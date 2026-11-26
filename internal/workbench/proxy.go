@@ -29,17 +29,19 @@ var (
 )
 
 type proxyInput struct {
-	ID           string   `json:"id"`
-	Name         string   `json:"name"`
-	URL          string   `json:"url"`
-	Content      string   `json:"content"`
-	Interval     int      `json:"interval_hours"`
-	HostDownload bool     `json:"host_download"`
-	NodeID       string   `json:"node_id"`
-	NodeIDs      []string `json:"node_ids"`
-	Port         int      `json:"port"`
-	Server       string   `json:"server"`
-	ServerPort   int      `json:"server_port"`
+	ID           string                     `json:"id"`
+	Name         string                     `json:"name"`
+	URL          string                     `json:"url"`
+	Content      string                     `json:"content"`
+	Interval     int                        `json:"interval_hours"`
+	HostDownload bool                       `json:"host_download"`
+	NodeID       string                     `json:"node_id"`
+	NodeIDs      []string                   `json:"node_ids"`
+	Port         int                        `json:"port"`
+	Server       string                     `json:"server"`
+	ServerPort   int                        `json:"server_port"`
+	NodeDNSURL   *string                    `json:"node_dns_url"`
+	LoopbackNode *managedproxy.LoopbackNode `json:"loopback_node"`
 	// Action may repeat the operation named by the request path, which
 	// scripted callers tend to send (#763); a different value is rejected.
 	Action string `json:"action"`
@@ -66,6 +68,16 @@ func (s *Server) proxyStatus(w http.ResponseWriter, r *http.Request) {
 				// Local nodes can be edited in place, so the form shows their
 				// address. Credentials and other options are never returned.
 				node["server"], node["port"] = n.Config["server"], n.Config["port"]
+			}
+			if n.Loopback {
+				if endpoint, local := p.LocalProxyDNS(n.ID); local {
+					node["local_upstream"] = true
+					node["node_dns_host"] = ""
+					if endpoint != "" {
+						requestURL, _, _ := managedproxy.ParseLocalProxyDNSURL(endpoint)
+						node["node_dns_host"] = cage.DNSHost(requestURL)
+					}
+				}
 			}
 			if reason := blocked[n.ID]; reason != "" {
 				node["blocked_reason"] = reason
@@ -173,6 +185,12 @@ var proxyCoreActions = map[string]bool{"import": true, "import-local": true, "re
 // workbench keep their wording, and translation. Checks against saved sources
 // and nodes stay in changeProxy, which runs serialized with other operations.
 func checkProxyInput(action string, in proxyInput) error {
+	if in.LoopbackNode != nil && action != "import" {
+		return errors.New("手动本机节点仅可通过添加来源导入")
+	}
+	if in.NodeDNSURL != nil && action != "edit-node" {
+		return errors.New("节点的加密 DNS 仅可通过编辑节点修改")
+	}
 	switch action {
 	case "import":
 		if in.ID != "" {
@@ -183,6 +201,12 @@ func checkProxyInput(action string, in proxyInput) error {
 		}
 		if in.Interval < 0 || in.Interval > 168 {
 			return errors.New("更新间隔应为 0–168 小时，0 表示手动更新")
+		}
+		if in.LoopbackNode != nil {
+			if in.URL != "" || in.Content != "" || in.Interval != 0 || in.HostDownload {
+				return errors.New("手动本机节点请只填写节点配置和来源名称")
+			}
+			return in.LoopbackNode.Validate()
 		}
 		if in.URL == "" && strings.TrimSpace(in.Content) == "" {
 			return errors.New("缺少 content 或 url：content 填写整份 Clash/Mihomo 配置或节点分享链接文本，url 填写 HTTPS 订阅链接")
@@ -222,6 +246,9 @@ func checkProxyInput(action string, in proxyInput) error {
 			}
 			if in.ServerPort < 1 || in.ServerPort > 65535 {
 				return errors.New("节点端口应为 1–65535")
+			}
+			if in.NodeDNSURL != nil {
+				return managedproxy.ValidateLocalProxyDNSURL(*in.NodeDNSURL)
 			}
 		}
 	case "select":
@@ -379,12 +406,29 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 			if n.ID == in.NodeID {
 				config := maps.Clone(n.Config)
 				config["server"], config["port"] = server, in.ServerPort
-				p.Sources[index].Nodes[i].Config = config
+				node := &p.Sources[index].Nodes[i]
+				node.Config = config
+				_, local := p.LocalProxyDNS(node.ID)
+				if in.NodeDNSURL != nil {
+					if !local {
+						return errors.New("节点的加密 DNS 仅适用于手动添加的本机 HTTP 或 SOCKS5 上游")
+					}
+					if err := managedproxy.ValidateLocalProxyDNSURL(*in.NodeDNSURL); err != nil {
+						return err
+					}
+					node.LoopbackDNSURL = strings.TrimSpace(*in.NodeDNSURL)
+				} else if !local {
+					node.LoopbackDNSURL = ""
+				}
 				found = true
+				break
 			}
 		}
 		if !found {
 			return errors.New("节点不存在")
+		}
+		if reason := p.BlockedNodes()[in.NodeID]; reason != "" {
+			return errors.New(reason)
 		}
 		candidate := p
 		if candidate.Selected == "" {
@@ -453,7 +497,12 @@ func (s *Server) changeProxy(action string, in proxyInput, resumeVersion *uint64
 				return err
 			}
 		}
-		if err = p.Import(in.Name, in.URL, data, in.ID, in.Interval, usage); err != nil {
+		if in.LoopbackNode != nil {
+			err = p.ImportLoopback(in.Name, *in.LoopbackNode)
+		} else {
+			err = p.Import(in.Name, in.URL, data, in.ID, in.Interval, usage)
+		}
+		if err != nil {
 			s.proxySourceFailure(in.ID, err)
 			return err
 		}
@@ -533,13 +582,14 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 	}
 	s.setMessage("正在验证节点配置…")
 	// The core resolves with the same endpoints as guest DNS and the DNS check.
-	p.GuestDNS, p.BootstrapDNS = old.DNSEndpoints(), old.BootstrapEndpoints()
+	cfg := old.WithProxyDNS(p, p.Selected)
+	p.GuestDNS, p.BootstrapDNS = cfg.CoreDNSEndpoints(), cfg.BootstrapEndpoints()
 	if err := validateProxyCore(ctx, s.profile, p); err != nil {
 		return err
 	}
-	// Changing the endpoint requires an environment restart; node-only switches
-	// keep its SSH sessions and VM alive and revoke the gate synchronously.
-	restartVM := s.vmRunning() && old.ProxyURL != p.Endpoint()
+	// The gate holds the DNS transport for its lifetime. Keep the VM alive
+	// across node switches only when the transport settings remain compatible.
+	restartVM := s.vmRunning() && (old.ProxyURL != p.Endpoint() || !old.SameDNSConnection(cfg))
 	if err := s.closeProxyGate("代理节点切换中，旧连接及检测授权已关闭"); err != nil {
 		return err
 	}
@@ -562,7 +612,6 @@ func (s *Server) applyProxy(p managedproxy.Store, old cage.Config, resumeVersion
 		}
 	}()
 	p.Revision = managedproxy.Token()
-	cfg := old
 	cfg.ExitPolicy = selectProxyExitPolicy(&p, previous, old.ExitPolicy, selectExit)
 	if err := p.Save(s.profile); err != nil {
 		return err

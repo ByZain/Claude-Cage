@@ -5,13 +5,25 @@ import { SafetyMessage } from "./safety-message";
 import { useTranslation } from "./interface-language.mjs";
 import {
   buildSettingsPayload,
+  defaultDoHURL,
   dnsDraftEqual,
   dnsEndpointStatusText,
-  dnsHostSummary,
+  dnsFallbackPlaceholder,
+  dnsModeFields,
+  dnsModeSummary,
+  showsGlobalDoH,
+  usesCustomDoH,
 } from "./initialization-dns-state.mjs";
 
 const setupApi = (path, body, method, headers = {}, options) =>
   api(path, body, method, { "X-Cage-Initiator": "setup", ...headers }, options);
+
+const readDNSDraft = (settings) => ({
+  dns_use_custom_doh: Boolean(settings.dns_use_custom_doh),
+  dns_url: settings.dns_url || "",
+  dns_fallback_urls: Array.isArray(settings.dns_fallback_urls) ? [...settings.dns_fallback_urls] : [],
+  dns_public_fallback: Boolean(settings.dns_public_fallback),
+});
 
 export function InitializationDNS({
   proxy,
@@ -64,11 +76,7 @@ export function InitializationDNS({
         const next = await apiClient("/settings");
         if (!active || !alive.current) return;
         setSaved(next);
-        setDraft(current => (current && dirtyRef.current ? current : {
-          dns_url: next.dns_url || "",
-          dns_fallback_urls: Array.isArray(next.dns_fallback_urls) ? [...next.dns_fallback_urls] : [],
-          dns_public_fallback: Boolean(next.dns_public_fallback),
-        }));
+        setDraft(current => current && dirtyRef.current ? current : readDNSDraft(next));
       } catch (err) {
         if (active && alive.current) setError(err.message);
       } finally {
@@ -79,7 +87,8 @@ export function InitializationDNS({
   }, [apiClient, proxy?.revision]);
 
   function updateField(key, value) {
-    setDraft(current => ({ ...(current || {}), [key]: value }));
+    const changes = key === "dns_use_custom_doh" ? dnsModeFields(value) : { dns_use_custom_doh: true, [key]: value };
+    setDraft(current => ({ ...current, ...changes }));
     setResult(null);
     setError("");
     setNotice("");
@@ -127,12 +136,8 @@ export function InitializationDNS({
       const reloaded = await apiClient("/settings");
       if (!alive.current) return;
       setSaved(reloaded);
-      setDraft({
-        dns_url: reloaded.dns_url || "",
-        dns_fallback_urls: Array.isArray(reloaded.dns_fallback_urls) ? [...reloaded.dns_fallback_urls] : [],
-        dns_public_fallback: Boolean(reloaded.dns_public_fallback),
-      });
-      setNotice(tr("已保存加密 DNS，可以继续安装。"));
+      setDraft(readDNSDraft(reloaded));
+      setNotice(tr("已保存 DNS 设置，可以继续安装。"));
       onSaved?.(reloaded);
     } catch (err) {
       if (alive.current) setError(err.message);
@@ -141,7 +146,10 @@ export function InitializationDNS({
     }
   }
 
-  const hostSummary = dnsHostSummary(draft?.dns_url);
+  const showDoH = showsGlobalDoH(saved, draft);
+  const upstreamDNS = !showDoH && saved?.dns_effective_mode === "upstream";
+  const upstreamCheck = result?.mode === "upstream" || (!result?.mode && upstreamDNS);
+  const hostSummary = dnsModeSummary(saved, draft, tr);
   const disabled = busy || loading || testing || saving;
 
   return (
@@ -154,49 +162,64 @@ export function InitializationDNS({
     >
       <summary>
         <ShieldCheck size={15} />
-        <span>{tr("加密 DNS")}</span>
+        <span>{tr("DNS 解析")}</span>
         <small>{hostSummary}</small>
         <ChevronDown size={15} className="initialization-dns-chevron" />
       </summary>
       <div className="initialization-dns-body">
         {draft && (
           <div className="initialization-dns-fields">
-            <label>
-              {tr("加密 DNS")}
-              <input
-                value={draft.dns_url}
-                onChange={(e) => updateField("dns_url", e.target.value)}
-                disabled={disabled}
-                spellCheck="false"
-                placeholder="https://1.1.1.1/dns-query"
-              />
-            </label>
-            <label>
-              {tr("备用加密 DNS（每行一个，最多 4 个）")}
-              <textarea
-                rows={2}
-                value={(draft.dns_fallback_urls ?? []).join("\n")}
-                onChange={(e) => updateField("dns_fallback_urls", e.target.value.split(/\r?\n/))}
-                disabled={disabled}
-                spellCheck="false"
-                placeholder="https://…/dns-query"
-              />
-            </label>
             <label className="initialization-dns-switch">
               <input
                 role="switch"
                 type="checkbox"
-                checked={Boolean(draft.dns_public_fallback)}
-                onChange={(e) => updateField("dns_public_fallback", e.target.checked)}
+                checked={usesCustomDoH(draft)}
+                onChange={(e) => updateField("dns_use_custom_doh", e.target.checked)}
                 disabled={disabled}
               />
-              <span>{tr("以上端点都不可用时改用 Google 公共 DNS（8.8.8.8）")}</span>
+              <span>{tr("指定加密 DNS")}</span>
             </label>
+            {upstreamDNS && <p className="field-help">
+              {tr("域名由本机代理解析。可编辑节点填写 DoH 地址，或在这里指定加密 DNS。")}
+            </p>}
+            {showDoH && <>
+              <label>
+                {tr("加密 DNS")}
+                <input
+                  value={draft.dns_url}
+                  onChange={(e) => updateField("dns_url", e.target.value)}
+                  disabled={disabled}
+                  spellCheck="false"
+                  placeholder={defaultDoHURL}
+                />
+              </label>
+              <label>
+                {tr("备用加密 DNS（每行一个，最多 4 个）")}
+                <textarea
+                  rows={2}
+                  value={(draft.dns_fallback_urls ?? []).join("\n")}
+                  onChange={(e) => updateField("dns_fallback_urls", e.target.value.split(/\r?\n/))}
+                  disabled={disabled}
+                  spellCheck="false"
+                  placeholder={dnsFallbackPlaceholder(draft)}
+                />
+              </label>
+              <label className="initialization-dns-switch">
+                <input
+                  role="switch"
+                  type="checkbox"
+                  checked={Boolean(draft.dns_public_fallback)}
+                  onChange={(e) => updateField("dns_public_fallback", e.target.checked)}
+                  disabled={disabled}
+                />
+                <span>{tr("以上端点都不可用时改用 Google 公共 DNS（8.8.8.8）")}</span>
+              </label>
+            </>}
           </div>
         )}
 
         {!proxyApplied && (
-          <p className="field-help">{tr("请先选择并应用代理节点，再测试加密 DNS。")}</p>
+          <p className="field-help">{tr("请先选择并应用代理节点，再测试 DNS。")}</p>
         )}
 
         <div className="initialization-dns-actions">
@@ -206,7 +229,7 @@ export function InitializationDNS({
             onClick={runCheck}
           >
             {testing && <LoaderCircle size={14} className="spin" />}
-            {testing ? tr("正在测试加密 DNS…") : tr("测试加密 DNS")}
+            {testing ? tr("正在测试 DNS…") : tr("测试 DNS")}
           </button>
           <button
             type="button"
@@ -215,19 +238,21 @@ export function InitializationDNS({
             onClick={saveDNS}
           >
             {saving && <LoaderCircle size={14} className="spin" />}
-            {saving ? tr("正在保存加密 DNS…") : tr("保存设置")}
+            {saving ? tr("正在保存 DNS 设置…") : tr("保存设置")}
           </button>
         </div>
 
         {result && (
           <div className="initialization-dns-results" role="status">
-            <p className="field-help">{tr("经所选节点解析 {0}", result.target)}</p>
+            <p className="field-help">
+              {upstreamCheck ? tr("测试本机代理能否按域名连接 {0}", result.target) : tr("经所选节点解析 {0}", result.target)}
+            </p>
             <ul>
               {(result.endpoints || []).map((endpoint, idx) => (
                 <li key={`${endpoint.host}-${endpoint.role}-${idx}`} data-status={endpoint.status}>
-                  <code>{endpoint.host}</code>
+                  {upstreamCheck ? <span>{tr("本机代理解析")}</span> : <code>{endpoint.host}</code>}
                   <span className={`initialization-dns-status initialization-dns-status--${endpoint.status}`}>
-                    {dnsEndpointStatusText(endpoint, tr)}
+                    {dnsEndpointStatusText(endpoint, tr, !upstreamCheck)}
                   </span>
                 </li>
               ))}

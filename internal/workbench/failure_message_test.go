@@ -10,6 +10,18 @@ import (
 	"github.com/sylvinus/agent-vm/internal/host"
 )
 
+func TestExecutionFailureNamesInstallDNSPreflight(t *testing.T) {
+	exitErr := errors.New("exit status 1")
+	upstreamErr := executionFailure("准备 Debian 13 镜像", exitErr, cage.InstallUpstreamFailureMarker+"\n")
+	if !strings.Contains(upstreamErr.Error(), "经本机代理") || strings.Contains(upstreamErr.Error(), "加密 DNS") {
+		t.Fatalf("upstream unavailable: %v", upstreamErr)
+	}
+	err := executionFailure("准备 Debian 13 镜像", exitErr, cage.InstallDNSFailureMarker+"\n")
+	if !strings.Contains(err.Error(), "检查安装 DNS") || strings.Contains(err.Error(), "准备 Debian 13 镜像") {
+		t.Fatalf("failed DoH: %v", err)
+	}
+}
+
 func TestExecutionFailureNamesWindowsHypervisorPreflight(t *testing.T) {
 	for _, line := range []string{host.HypervisorNotReady, host.HypervisorPlatformMissing} {
 		output := "校验系统材料 696.8 / 696.8 MiB（100%）\nStarting agent-vm setup...\n" + line + "\n"

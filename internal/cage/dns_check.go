@@ -22,6 +22,9 @@ import (
 // installation; probing it checks the exact DNS path APT relies on.
 const DefaultDNSCheckTarget = "deb.debian.org"
 
+const InstallDNSFailureMarker = "CAGE_INSTALL_DNS_FAILED"
+const InstallUpstreamFailureMarker = "CAGE_INSTALL_UPSTREAM_FAILED"
+
 const (
 	DNSCheckOK         = "ok"
 	DNSCheckConnection = "connection"
@@ -48,6 +51,7 @@ type DNSEndpointCheck struct {
 
 // DNSCheckResult reports the per-endpoint encrypted DNS test results.
 type DNSCheckResult struct {
+	Mode      string             `json:"mode,omitempty"`
 	Target    string             `json:"target"`
 	OK        bool               `json:"ok"`
 	Endpoints []DNSEndpointCheck `json:"endpoints"`
@@ -64,6 +68,82 @@ func CheckDNS(ctx context.Context, cfg Config) (DNSCheckResult, error) {
 	return e.CheckDNSEndpoints(ctx, cfg, DefaultDNSCheckTarget)
 }
 
+// ProbeInstallDNS follows the same resolver fallback as APT and accepts a
+// public address for any of the Debian installation sources.
+func ProbeInstallDNS(ctx context.Context, cfg Config) error {
+	e, err := NewEgress(cfg)
+	if err != nil {
+		return err
+	}
+	defer e.client.CloseIdleConnections()
+	hosts := []string{DefaultDNSCheckTarget, "mirrors.nju.edu.cn", "mirrors.ustc.edu.cn"}
+	if e.upstreamDNS != nil {
+		var probeErr error
+		for _, host := range hosts {
+			// Give each source its own timeout within the installation budget.
+			result := e.checkUpstreamHost(ctx, host, "/debian/dists/trixie/InRelease")
+			if result.Status == DNSCheckOK {
+				return nil
+			}
+			probeErr = errors.Join(probeErr, fmt.Errorf("%s: %s", host, result.Detail))
+		}
+		return fmt.Errorf("经本机代理无法访问 Debian 软件源，请检查上游连接和域名解析: %w", probeErr)
+	}
+	for _, host := range hosts {
+		query := new(dns.Msg).SetQuestion(dns.Fqdn(host), dns.TypeA)
+		reply, err := e.ExchangeDNS(ctx, query)
+		if err != nil {
+			return err
+		}
+		if reply.Rcode != dns.RcodeSuccess {
+			continue
+		}
+		for _, answer := range reply.Answer {
+			if a, ok := answer.(*dns.A); ok {
+				if ip, ok := netip.AddrFromSlice(a.A); ok && e.Allows("tcp", netip.AddrPortFrom(ip.Unmap(), 443)) {
+					return nil
+				}
+			}
+		}
+	}
+	return errors.New("加密 DNS 未返回 Debian 软件源的可用公网 IPv4 地址")
+}
+
+// A domain-based HTTPS request proves more than the guest's synthetic DNS
+// answer can: the proxy reached a server with a certificate for that name.
+func (e *Egress) checkUpstreamHost(ctx context.Context, host, path string) DNSEndpointCheck {
+	start := time.Now()
+	result := DNSEndpointCheck{Host: host, Role: "upstream", Status: DNSCheckConnection}
+	transport := &http.Transport{DialContext: e.DialContext, DisableKeepAlives: true, ForceAttemptHTTP2: true}
+	defer transport.CloseIdleConnections()
+	client := &http.Client{
+		Transport: transport,
+		Timeout:   dnsCheckEndpointTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodHead, "https://"+host+path, nil)
+	if err != nil {
+		result.Detail = "目标域名无效"
+		return result
+	}
+	response, err := client.Do(request)
+	result.DurationMS = time.Since(start).Milliseconds()
+	if err != nil {
+		result.Detail = "经本机代理连接目标域名失败"
+		return result
+	}
+	response.Body.Close()
+	if response.StatusCode < 200 || response.StatusCode >= 400 {
+		result.Status = DNSCheckResponse
+		result.Detail = fmt.Sprintf("目标服务器返回 HTTP %d", response.StatusCode)
+		return result
+	}
+	result.Status = DNSCheckOK
+	return result
+}
+
 // CheckDNSEndpoints queries target (type A) against each configured DoH
 // endpoint in order through e's proxy-only transport, classifying connection/TLS
 // errors, HTTP/DNS error responses, empty answers, and valid public IPv4 A
@@ -72,6 +152,14 @@ func (e *Egress) CheckDNSEndpoints(ctx context.Context, cfg Config, target strin
 	target = strings.TrimSpace(strings.TrimSuffix(target, "."))
 	if target == "" {
 		target = DefaultDNSCheckTarget
+	}
+	if e.upstreamDNS != nil {
+		host, ok := upstreamName(target)
+		if !ok {
+			return DNSCheckResult{}, errors.New("invalid DNS check target")
+		}
+		result := e.checkUpstreamHost(ctx, host, "/")
+		return DNSCheckResult{Target: host, Mode: "upstream", OK: result.Status == DNSCheckOK, Endpoints: []DNSEndpointCheck{result}}, nil
 	}
 	q := new(dns.Msg)
 	q.SetQuestion(dns.Fqdn(target), dns.TypeA)
@@ -91,7 +179,7 @@ func (e *Egress) CheckDNSEndpoints(ctx context.Context, cfg Config, target strin
 		transport.Proxy = nil
 		transport.DisableKeepAlives = true
 	} else {
-		transport = &http.Transport{Proxy: nil, DialContext: e.DialContext, ForceAttemptHTTP2: true, DisableKeepAlives: true}
+		transport = &http.Transport{Proxy: nil, DialContext: e.dnsDialer(e.DialContext), ForceAttemptHTTP2: true, DisableKeepAlives: true}
 	}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{

@@ -26,6 +26,39 @@ func TestLocalProxyAddresses(t *testing.T) {
 	}
 }
 
+func TestParseLocalProxyDNSURL(t *testing.T) {
+	for _, tt := range []struct{ input, requestURL, connectIP string }{
+		{"", "", ""},
+		{"https://cloudflare-dns.com/dns-query", "https://cloudflare-dns.com/dns-query", ""},
+		{"https://1.1.1.1/dns-query", "https://1.1.1.1/dns-query", ""},
+		{"https://104.26.12.31/dns-query#cloudflare-dns.com", "https://cloudflare-dns.com/dns-query", "104.26.12.31"},
+		{" https://104.26.12.31:8443/nested%2Fpath/dns-query#DNS.Example.com. ", "https://dns.example.com:8443/nested%2Fpath/dns-query", "104.26.12.31"},
+	} {
+		request, ip, err := ParseLocalProxyDNSURL(tt.input)
+		if err != nil || request != tt.requestURL || ip != tt.connectIP {
+			t.Errorf("ParseLocalProxyDNSURL(%q) = (%q, %q, %v), want (%q, %q, nil)", tt.input, request, ip, err, tt.requestURL, tt.connectIP)
+		}
+	}
+	for _, raw := range []string{
+		"https://cloudflare-dns.com/dns-query#dns.example.com",
+		"https://1.1.1.1/dns-query#",
+		"https://1.1.1.1/dns-query#localhost",
+		"https://1.1.1.1/dns-query#proxy.localhost",
+		"https://1.1.1.1/dns-query#10.0.0.1",
+		"https://1.1.1.1/dns-query#10.0.0.079",
+		"https://1.1.1.1/dns-query#cloudflare-dns.com&skip-cert-verify=true",
+		"https://1.1.1.1/dns-query#cloudflare-dns.com:443",
+		"https://1.1.1.1/dns-query?name=example.com#cloudflare-dns.com",
+		"https://user:password@1.1.1.1/dns-query#cloudflare-dns.com",
+		"https://192.168.1.5/dns-query#cloudflare-dns.com",
+		"https://198.18.0.1/dns-query#cloudflare-dns.com",
+	} {
+		if err := ValidateLocalProxyDNSURL(raw); err == nil {
+			t.Errorf("accepted invalid endpoint %q", raw)
+		}
+	}
+}
+
 func TestLegacyLocalNodeMigration(t *testing.T) {
 	profile := t.TempDir()
 	s, err := Load(profile)

@@ -15,7 +15,7 @@ func TestImageDownloadFailureNamesEachMirror(t *testing.T) {
 		vm.ImageDownloadMarker + " official:eof:kept nju:http-429:kept ustc:http-403:none\n"
 	err := executionFailure("准备 Debian 13 镜像", errors.New("exit status 1"), output)
 	text := err.Error()
-	for _, want := range []string{"Debian 官方源（连接被中途断开，已保留下载进度）", "南京大学镜像（HTTP 429，请求过于频繁，已保留下载进度）", "中国科学技术大学镜像（HTTP 403，服务器拒绝访问）", "换一个节点", "断点续传"} {
+	for _, want := range []string{"Debian 官方源（连接被中途断开，已保留下载进度）", "南京大学镜像（HTTP 429，请求过于频繁，已保留下载进度）", "中国科学技术大学镜像（HTTP 403，服务器拒绝访问）", "宿主机访问镜像站", "断点续传"} {
 		if !strings.Contains(text, want) {
 			t.Errorf("message lacks %q: %s", want, text)
 		}
@@ -33,7 +33,7 @@ func TestImageDownloadFailureNamesEachMirror(t *testing.T) {
 // cannot help, so the next step names the host proxy settings instead.
 func TestImageDownloadFailureNamesHostProxy(t *testing.T) {
 	reason, next, ok := imageDownloadFailure(vm.ImageDownloadMarker + " official:proxy:kept nju:proxy:none")
-	if !ok || !strings.Contains(reason, "Debian 官方源（无法连接宿主机代理，已保留下载进度）") || !strings.Contains(next, "HTTPS_PROXY") || !strings.Contains(next, "换节点无效") || strings.Contains(next, "换一个节点") || !strings.Contains(next, "断点续传") {
+	if !ok || !strings.Contains(reason, "Debian 官方源（无法连接宿主机代理，已保留下载进度）") || !strings.Contains(next, "HTTPS_PROXY") || !strings.Contains(next, "正在运行的代理端口") || strings.Contains(next, "换一个节点") || !strings.Contains(next, "断点续传") {
 		t.Fatalf("reason %q next %q", reason, next)
 	}
 }
@@ -42,7 +42,7 @@ func TestImageDownloadFailureNamesHostProxy(t *testing.T) {
 // next step points at those settings rather than at a different Cage node.
 func TestImageDownloadFailureNamesHostProxySettings(t *testing.T) {
 	reason, next, ok := imageDownloadFailure(vm.ImageDownloadMarker + " official:proxy-config:none nju:proxy-config:none")
-	if !ok || !strings.Contains(reason, "Debian 官方源（无法解析宿主机代理设置）") || !strings.Contains(next, "PAC") || !strings.Contains(next, "未改为直连") || strings.Contains(next, "换一个节点") {
+	if !ok || !strings.Contains(reason, "Debian 官方源（无法解析宿主机代理设置）") || !strings.Contains(next, "PAC") || !strings.Contains(next, "HTTPS_PROXY") || strings.Contains(next, "换一个节点") {
 		t.Fatalf("reason %q next %q", reason, next)
 	}
 }

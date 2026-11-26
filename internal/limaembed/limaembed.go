@@ -106,7 +106,7 @@ func Run(args []string) bool {
 			if err != nil {
 				logrus.Fatal(err)
 			}
-			usernet.Outbound, usernet.GuestDial = egress.Allows, egress.DialContext
+			usernet.Outbound, usernet.GuestDial = egress.Allows, egress.DialGuest
 			usernet.DNSExchange, dns.Exchange = egress.ExchangeDNS, egress.ExchangeDNS
 		} else {
 			gate, err := cage.NewEgressGate(cfg)

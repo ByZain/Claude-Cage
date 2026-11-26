@@ -98,7 +98,7 @@ func NewEgressGate(cfg Config) (*EgressGate, error) {
 		state: GateStatus{Policy: SafetyPolicyVersion, RunID: hex.EncodeToString(id[:]), Configuration: cfg.Fingerprint(), Mode: GateClosed, Reason: "等待关键检查"}}
 	// DoH pools must obey revocation too; only this private transport can dial
 	// the configured resolver hostname without accepting a guest-supplied host.
-	raw.client.Transport.(*http.Transport).DialContext = g.dialDNS
+	raw.client.Transport.(*http.Transport).DialContext = raw.dnsDialer(g.dialDNS)
 	return g, nil
 }
 
@@ -123,6 +123,12 @@ func (g *EgressGate) SyncProxyRevision(cfg Config) error {
 		before.ExitPolicy, after.ExitPolicy = ExitPolicy{}, ExitPolicy{}
 	}
 	before.ProxyRevision, after.ProxyRevision = "", ""
+	if before.UsesCustomDoH() && after.UsesCustomDoH() {
+		// Node-provided endpoints have no effect under an explicit override.
+		before.nodeDNSURL, after.nodeDNSURL = "", ""
+		before.nodeDNSConnectIP, after.nodeDNSConnectIP = "", ""
+		before.localProxyDNS, after.localProxyDNS = false, false
+	}
 	if !reflect.DeepEqual(before, after) || cfg.ProxyRevision == "" {
 		g.mu.Unlock()
 		return errors.New("出口地址或环境设置变化需要重启环境")
@@ -343,27 +349,28 @@ func (g *EgressGate) track(c net.Conn, epoch uint64) (net.Conn, error) {
 }
 
 func (g *EgressGate) DialContext(ctx context.Context, network, addr string) (net.Conn, error) {
-	dst, err := netip.ParseAddrPort(addr)
+	_, err := netip.ParseAddrPort(addr)
 	if err != nil || (network != "tcp" && network != "tcp4" && network != "tcp6") {
 		return nil, ErrGateClosed
 	}
 	if addr == DiagnosticAddress {
 		return g.dialDiagnostic(ctx)
 	}
-	if !g.raw.Allows("tcp", dst) {
-		return nil, ErrGateClosed
-	}
-	return g.dialDNS(ctx, network, addr)
+	return g.dialOpen(ctx, network, addr, g.raw.DialGuest)
 }
 
-// Shared guarded dial; the resolver is the only caller allowed to supply names.
-func (g *EgressGate) dialDNS(ctx context.Context, network, addr string) (net.Conn, error) {
+func (g *EgressGate) dialDNS(ctx context.Context, network, address string) (net.Conn, error) {
+	return g.dialOpen(ctx, network, address, g.raw.DialContext)
+}
+
+// Both guest TCP and DoH connections obey the current gate epoch.
+func (g *EgressGate) dialOpen(ctx context.Context, network, addr string, dial func(context.Context, string, string) (net.Conn, error)) (net.Conn, error) {
 	ctx, done, epoch, err := g.operation(ctx, false)
 	if err != nil {
 		return nil, err
 	}
 	defer done()
-	c, err := g.raw.DialContext(ctx, network, addr)
+	c, err := dial(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}

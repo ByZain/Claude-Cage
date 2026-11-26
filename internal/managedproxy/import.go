@@ -141,8 +141,7 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		if issue.Reason != "" {
 			continue
 		}
-		h := sha256.Sum256([]byte(sourceID + "\x00" + name))
-		id := hex.EncodeToString(h[:12])
+		id := importedNodeID(sourceID, name)
 		names[name], indexes[id] = id, i
 		candidates = append(candidates, Node{ID: id, Name: name, Type: typ, Config: p})
 	}
@@ -213,6 +212,11 @@ func parseNodes(data []byte, sourceID string) ([]Node, []NodeIssue, error) {
 		return nil, skipped, fmt.Errorf("没有可导入的节点，已跳过 %d 个；%s", len(skipped), strings.Join(details, "；"))
 	}
 	return out, skipped, nil
+}
+
+func importedNodeID(sourceID, name string) string {
+	h := sha256.Sum256([]byte(sourceID + "\x00" + name))
+	return hex.EncodeToString(h[:12])
 }
 
 // singleNodeGroups maps each proxy group to its members when the group lists

@@ -1,8 +1,12 @@
 package cage
 
 import (
+	"bufio"
+	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/miekg/dns"
 	"github.com/sylvinus/agent-vm/internal/exitpolicy"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
@@ -56,6 +61,79 @@ func TestAccountRouteRequiresBothGateAndNodeEvidence(t *testing.T) {
 	reject()
 	if verified != 2 {
 		t.Fatal("unexpected verification count", verified)
+	}
+}
+
+func TestAccountRouteDialsItsOwnAssignedDNSAddress(t *testing.T) {
+	const fixedTarget = "account-routing.example.com"
+	proxyDestination := make(chan string, 1)
+	proxy := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		proxyDestination <- r.Host
+		w.WriteHeader(http.StatusOK)
+	}))
+	t.Cleanup(proxy.Close)
+
+	gate := fixtureGate(t)
+	fixtureGrant(t, gate)
+	newHandler := func() *nodeHandler {
+		cfg := DefaultConfig()
+		cfg.ProxyURL, cfg.localProxyDNS = proxy.URL, true
+		raw, err := NewEgress(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &nodeHandler{parent: gate, life: t.Context(), raw: raw, fingerprint: gate.Status().Configuration,
+			verify: func(context.Context) error { return nil }}
+	}
+	owner, other := newHandler(), newHandler()
+	q := new(dns.Msg).SetQuestion(dns.Fqdn(fixedTarget), dns.TypeA)
+	wire, err := q.Pack()
+	if err != nil {
+		t.Fatal(err)
+	}
+	response := httptest.NewRecorder()
+	owner.ServeHTTP(response, httptest.NewRequest(http.MethodPost, "/dns", bytes.NewReader(wire)))
+	var answer dns.Msg
+	if err := answer.Unpack(response.Body.Bytes()); err != nil || response.Code != http.StatusOK || len(answer.Answer) != 1 {
+		t.Fatalf("DNS response: status %d, answer %v, error %v", response.Code, answer.Answer, err)
+	}
+	address, ok := answer.Answer[0].(*dns.A)
+	if !ok {
+		t.Fatalf("DNS response did not include IPv4: %v", answer.Answer)
+	}
+	dst := net.JoinHostPort(address.A.String(), "443")
+	response = httptest.NewRecorder()
+	other.ServeHTTP(response, httptest.NewRequest(http.MethodConnect, dst, nil))
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("unissued address on another account: status %d", response.Code)
+	}
+	ownerServer := httptest.NewServer(owner)
+	t.Cleanup(ownerServer.Close)
+	conn, err := net.DialTimeout("tcp", ownerServer.Listener.Addr().String(), 3*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = conn.Close() })
+	if err := conn.SetDeadline(time.Now().Add(3 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", dst, dst); err != nil {
+		t.Fatal(err)
+	}
+	result, err := http.ReadResponse(bufio.NewReader(conn), &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result.StatusCode != http.StatusOK {
+		t.Fatalf("issued address on owning account: status %d", result.StatusCode)
+	}
+	select {
+	case got := <-proxyDestination:
+		if got != net.JoinHostPort(fixedTarget, "443") {
+			t.Fatalf("upstream saw %q instead of the queried name", got)
+		}
+	default:
+		t.Fatal("assigned address never reached the proxy")
 	}
 }
 

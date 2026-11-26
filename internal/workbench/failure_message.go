@@ -27,6 +27,14 @@ func executionFailure(action string, err error, output string) error {
 		limaNameTooLong.MatchString(lower) {
 		return usererror.New(action, cage.LimaSocketPathReason, cage.LimaSocketPathHelp, err)
 	}
+	for _, line := range strings.Split(output, "\n") {
+		switch strings.TrimSpace(line) {
+		case cage.InstallUpstreamFailureMarker:
+			return usererror.New("检查 Debian 软件源", "经本机代理连接 Debian 软件源失败", "请检查 SOCKS/HTTP 上游的连接和域名解析，再继续安装。", err)
+		case cage.InstallDNSFailureMarker:
+			return usererror.New("检查安装 DNS", "经所选节点的加密 DNS 未能解析 Debian 软件源", "打开“测试或修改 DNS”检查解析地址，通过后继续安装。", err)
+		}
+	}
 	if reason, next, ok := imageDownloadFailure(output); ok {
 		return usererror.New(action, reason, next, err)
 	}

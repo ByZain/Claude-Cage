@@ -89,6 +89,7 @@ func TestLimaCreateRejectsSocketPathTooLong(t *testing.T) {
 
 func TestCageDebianMirrors(t *testing.T) {
 	l := newTestLima(t)
+	t.Setenv("CAGE_LIMA_CACHE_DIR", t.TempDir())
 	config := filepath.Join(t.TempDir(), "config.json")
 	data, err := json.Marshal(cage.DefaultConfig())
 	if err != nil {
@@ -132,7 +133,7 @@ func TestCageDebianMirrors(t *testing.T) {
 		if len(images) != 3 {
 			t.Fatalf("%s: expected two mirrors and one upstream, got %+v", arch, images)
 		}
-		for i, base := range []string{"https://cloud.debian.org/images/cloud/", "https://mirrors.nju.edu.cn/debian-cdimage/cloud/", "https://mirrors.ustc.edu.cn/debian-cdimage/cloud/"} {
+		for i, base := range []string{"https://mirrors.nju.edu.cn/debian-cdimage/cloud/", "https://mirrors.ustc.edu.cn/debian-cdimage/cloud/", "https://cloud.debian.org/images/cloud/"} {
 			if !strings.HasPrefix(images[i].Location, base) || images[i].Digest != images[2].Digest || images[i].Digest.Validate() != nil {
 				t.Fatalf("unexpected image or missing pin: %+v", images[i])
 			}

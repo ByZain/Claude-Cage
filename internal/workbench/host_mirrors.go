@@ -146,7 +146,7 @@ func mirrorProbeClient(cfg cage.Config) (*http.Client, func(), error) {
 	if err != nil {
 		return nil, nil, err
 	}
-	transport := &http.Transport{Proxy: nil, DialContext: egress.DialContext, DisableKeepAlives: true}
+	transport := &http.Transport{Proxy: nil, DialContext: egress.DialDownload, DisableKeepAlives: true}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("mirror redirect refused") }}
 	return client, transport.CloseIdleConnections, nil
 }

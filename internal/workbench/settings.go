@@ -54,6 +54,9 @@ type Preferences struct {
 	// full TLS 1.3 / post-quantum handshakes intact for proxy chains that drop
 	// large initial writes with EOF. Off by default.
 	TLSClientHelloSplit bool `json:"tls_client_hello_split,omitempty"`
+	// DNSUseCustomDoH explicitly selects the configured DoH, even for its
+	// default URL, instead of inheriting the selected local proxy's resolver.
+	DNSUseCustomDoH bool `json:"dns_use_custom_doh,omitempty"`
 	// LocationIPInfoFallback lets ipinfo.io receive the measured exit IP
 	// after the five default location providers all fail. Off by default; its
 	// answer counts at country level only.
@@ -162,6 +165,8 @@ type Settings struct {
 	DNSFallbackURLs   []string        `json:"dns_fallback_urls"`
 	DNSPublicFallback bool            `json:"dns_public_fallback"`
 	DNSBootstrapURLs  []string        `json:"dns_bootstrap_urls"`
+	DNSEffectiveMode  string          `json:"dns_effective_mode"`
+	DNSNodeHost       string          `json:"dns_node_host,omitempty"`
 	Timezone          string          `json:"timezone"`
 	Locale            string          `json:"locale"`
 	BrowserLanguage   string          `json:"browser_language"`
@@ -225,13 +230,21 @@ func settingsView(c cage.Config, p Preferences) Settings {
 	}
 	p.BrowserHomeURL = browserHomeURL(p)
 	p.ClaudeTerminalCommand = claudeTerminalCommand(p)
-	return Settings{Preferences: p, DNSURL: c.DNSURL, DNSFallbackURLs: nonNil(c.DNS.FallbackURLs()), DNSPublicFallback: c.DNS.PublicFallback, DNSBootstrapURLs: nonNil(c.DNS.BootstrapURLs()), Timezone: c.Timezone, Locale: c.Locale, BrowserLanguage: c.BrowserLanguage, ExitPolicy: c.ExitPolicy.Normalized()}
+	p.DNSUseCustomDoH = c.UsesCustomDoH()
+	mode, nodeHost := c.DNSMode()
+	return Settings{Preferences: p, DNSURL: c.DNSURL, DNSFallbackURLs: nonNil(c.DNS.FallbackURLs()), DNSPublicFallback: c.DNS.PublicFallback, DNSBootstrapURLs: nonNil(c.DNS.BootstrapURLs()), DNSEffectiveMode: mode, DNSNodeHost: nodeHost, Timezone: c.Timezone, Locale: c.Locale, BrowserLanguage: c.BrowserLanguage, ExitPolicy: c.ExitPolicy.Normalized()}
 }
 func proposedSettings(input Settings, old cage.Config, profile string) (cage.Config, Preferences, error) {
 	if input.ExitPolicy == (cage.ExitPolicy{}) {
 		input.ExitPolicy = old.ExitPolicy
 	}
-	c := cage.Config{ProxyURL: old.ProxyURL, ProxyRevision: old.ProxyRevision, DNSURL: input.DNSURL, DNS: cage.NewDNSOptions(input.DNSFallbackURLs, input.DNSBootstrapURLs, input.DNSPublicFallback), TLSClientHelloSplit: input.TLSClientHelloSplit, Timezone: input.Timezone, Locale: input.Locale, BrowserLanguage: input.BrowserLanguage, ExitPolicy: input.ExitPolicy.Normalized()}
+	c := old
+	c.DNSURL = input.DNSURL
+	c.DNS = cage.NewDNSOptions(input.DNSFallbackURLs, input.DNSBootstrapURLs, input.DNSPublicFallback)
+	c.DNSUseCustomDoH = input.DNSUseCustomDoH
+	c.TLSClientHelloSplit = input.TLSClientHelloSplit
+	c.Timezone, c.Locale, c.BrowserLanguage = input.Timezone, input.Locale, input.BrowserLanguage
+	c.ExitPolicy = input.ExitPolicy.Normalized()
 	if err := c.Validate(); err != nil {
 		return c, input.Preferences, err
 	}

@@ -9,9 +9,11 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/sylvinus/agent-vm/internal/host"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 // DNSOptionsFile sits beside the configuration. A separate file keeps the main
@@ -75,14 +77,80 @@ func (o DNSOptions) FallbackURLs() []string { return splitList(o.fallback) }
 // BootstrapURLs are the user's node-name resolvers; empty means the defaults.
 func (o DNSOptions) BootstrapURLs() []string { return splitList(o.bootstrap) }
 
-// DNSEndpoints is every endpoint guest DNS, the DNS check and the proxy core's
-// own nameserver use, in order. All of them go through the selected proxy.
+// WithProxyDNS binds automatic DNS to the concrete node chosen for this route.
+func (c Config) WithProxyDNS(store managedproxy.Store, nodeID string) Config {
+	raw, local := store.LocalProxyDNS(nodeID)
+	c.localProxyDNS = local
+	c.nodeDNSURL, c.nodeDNSConnectIP, _ = managedproxy.ParseLocalProxyDNSURL(raw)
+	return c
+}
+
+// WithProxyFrom retains the active route while restoring other settings.
+func (c Config) WithProxyFrom(active Config) Config {
+	c.ProxyURL, c.ProxyRevision = active.ProxyURL, active.ProxyRevision
+	c.nodeDNSURL, c.localProxyDNS = active.nodeDNSURL, active.localProxyDNS
+	c.nodeDNSConnectIP = active.nodeDNSConnectIP
+	return c
+}
+
+// UsesCustomDoH also recognizes explicitly configured addresses from older builds.
+func (c Config) UsesCustomDoH() bool {
+	return c.DNSUseCustomDoH || c.DNSURL != managedproxy.DefaultGuestDNSURL || c.DNS.fallback != "" || c.DNS.PublicFallback
+}
+
+// DNSMode names the effective resolver and discloses only the host of a node's URL.
+func (c Config) DNSMode() (mode, nodeHost string) {
+	if c.localProxyDNS && !c.UsesCustomDoH() {
+		if c.nodeDNSURL == "" {
+			return "upstream", ""
+		}
+		return "node", DNSHost(c.nodeDNSURL)
+	}
+	return "doh", ""
+}
+
+func (c Config) usesUpstreamDNS() bool {
+	return c.localProxyDNS && c.nodeDNSURL == "" && !c.UsesCustomDoH()
+}
+
+// DNSEndpoints is the ordered list used by guest DNS and the installation
+// DNS check. Requests go through the selected proxy.
 func (c Config) DNSEndpoints() []string {
-	list := append([]string{c.DNSURL}, c.DNS.FallbackURLs()...)
+	if c.localProxyDNS && !c.UsesCustomDoH() {
+		return cleanList([]string{c.nodeDNSURL})
+	}
+	fallback := c.DNS.FallbackURLs()
+	list := append([]string{c.DNSURL}, fallback...)
+	if !c.DNSUseCustomDoH && c.DNSURL == managedproxy.DefaultGuestDNSURL && len(fallback) == 0 {
+		list = managedproxy.DefaultGuestDNSEndpoints()
+	}
 	if c.DNS.PublicFallback {
 		list = append(list, PublicDNSFallback)
 	}
 	return cleanList(list)
+}
+
+func (c Config) effectiveNodeDNSConnectIP() string {
+	if c.localProxyDNS && !c.UsesCustomDoH() {
+		return c.nodeDNSConnectIP
+	}
+	return ""
+}
+
+// SameDNSConnection detects changes that require the host gateway to restart.
+func (c Config) SameDNSConnection(other Config) bool {
+	return c.usesUpstreamDNS() == other.usesUpstreamDNS() &&
+		c.effectiveNodeDNSConnectIP() == other.effectiveNodeDNSConnectIP() &&
+		slices.Equal(c.DNSEndpoints(), other.DNSEndpoints())
+}
+
+// The host gateway implements fixed-IP DoH. A manual SOCKS/HTTP final node
+// receives destination names from the core and handles its own resolution.
+func (c Config) CoreDNSEndpoints() []string {
+	if endpoints := c.DNSEndpoints(); len(endpoints) != 0 && c.effectiveNodeDNSConnectIP() == "" {
+		return endpoints
+	}
+	return []string{"rcode://refused"}
 }
 
 // BootstrapEndpoints resolves proxy server names on the host network.

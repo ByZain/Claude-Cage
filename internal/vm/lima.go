@@ -25,6 +25,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/durable"
 	"github.com/sylvinus/agent-vm/internal/guestprofile"
 
+	"github.com/lima-vm/lima/v2/pkg/downloader"
 	"github.com/lima-vm/lima/v2/pkg/driver/external/server"
 	"github.com/lima-vm/lima/v2/pkg/driverutil"
 	"github.com/lima-vm/lima/v2/pkg/guestidentity"
@@ -448,23 +449,39 @@ func (l *Lima) Create(ctx context.Context, name, template string, s Settings, lo
 // All three locations must supply the exact release pinned by the embedded
 // template. In particular, never accept an unpinned daily image on fallback.
 func cageDebianImages(images []limatype.Image) ([]byte, error) {
-	upstream := debianImageMirrors[0].base
-	var candidates []limatype.Image
+	cache, _ := downloader.CacheEntries(downloader.WithCache())
+	var candidates [3][]limatype.Image
 	for _, img := range images {
-		suffix, ok := strings.CutPrefix(img.Location, upstream)
+		suffix, ok := strings.CutPrefix(img.Location, debianCloudOfficial)
 		if !ok || img.Variant != "genericcloud" || img.Digest.Validate() != nil || img.Digest.Algorithm() != "sha512" {
 			continue
 		}
 		for _, mirror := range debianImageMirrors {
 			candidate := img
 			candidate.Location = mirror.base + suffix
-			candidates = append(candidates, candidate)
+			cacheDir := cache[downloader.CacheKey(candidate.Location)]
+			priority := imageCachePriority(cacheDir)
+			candidates[priority] = append(candidates[priority], candidate)
 		}
 	}
-	if len(candidates) == 0 {
+	ordered := slices.Concat(candidates[:]...)
+	if len(ordered) == 0 {
 		return nil, errors.New("embedded Debian template contains no pinned cloud image")
 	}
-	return json.Marshal(candidates)
+	return json.Marshal(ordered)
+}
+
+// Lima keeps complete and partial data per URL. Prefer reusing those bytes
+// over a fresh download; Lima still validates the image under its cache lock.
+func imageCachePriority(dir string) int {
+	if dir != "" {
+		for priority, name := range []string{"data", "data.part"} {
+			if info, err := os.Stat(filepath.Join(dir, name)); err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+				return priority
+			}
+		}
+	}
+	return 2
 }
 
 func (l *Lima) Clone(ctx context.Context, from, to string) error {
@@ -807,6 +824,11 @@ func (l *Lima) Start(ctx context.Context, name string, log io.Writer) error {
 			// only when it stalls, within an overall bound (#281).
 			ctx = instance.WithWatchHostAgentTimeout(ctx, FirstBootMaxWait)
 			ctx = instance.WithWatchHostAgentIdleTimeout(ctx, FirstBootIdleWait)
+		}
+		if os.Getenv(cage.ConfigEnv) != "" {
+			if err := prepareDebianImageCache(ctx, inst); err != nil {
+				return err
+			}
 		}
 		return vmStartError(instance.StartWithPaths(ctx, inst, false, progress, "", guestAgent), inst.Dir, started)
 	})

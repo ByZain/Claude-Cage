@@ -155,13 +155,39 @@ func TestSOCKSUsesRemoteDNSAndAuthentication(t *testing.T) {
 	}()
 	c := DefaultConfig()
 	c.ProxyURL = "socks5://alice:secret@" + l.Addr().String()
-	e, _ := NewEgress(c)
-	conn, err := e.DialContext(context.Background(), "tcp", "does-not-exist.invalid:443")
+	c.localProxyDNS = true
+	gate, err := NewEgressGate(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { gate.Close("test complete") })
+	query := new(dns.Msg).SetQuestion("upstream-routing.example.com.", dns.TypeA)
+	if _, err := gate.ExchangeDNS(t.Context(), query); !errors.Is(err, ErrGateClosed) {
+		t.Fatalf("closed gate resolved a name: %v", err)
+	}
+	fixtureGrant(t, gate)
+	for _, name := range []string{"host.localhost.", "home.arpa.", "127.0.0.1.", "lan.internal."} {
+		reply, err := gate.ExchangeDNS(t.Context(), new(dns.Msg).SetQuestion(name, dns.TypeA))
+		if err != nil || reply.Rcode != dns.RcodeNameError || len(reply.Answer) != 0 {
+			t.Fatalf("local destination %s received a route: %v, %v", name, reply, err)
+		}
+	}
+	for _, address := range []string{"198.19.255.254:443", "169.254.169.254:80", "127.0.0.1:17777"} {
+		if gate.Allows("tcp", netip.MustParseAddrPort(address)) {
+			t.Fatalf("unassigned or private address allowed: %s", address)
+		}
+	}
+	reply, err := gate.ExchangeDNS(t.Context(), query)
+	if err != nil || len(reply.Answer) != 1 {
+		t.Fatalf("guest lookup: %v, %v", reply, err)
+	}
+	destination := net.JoinHostPort(reply.Answer[0].(*dns.A).A.String(), "443")
+	conn, err := gate.DialContext(t.Context(), "tcp", destination)
 	if err != nil {
 		t.Fatal(err)
 	}
 	conn.Close()
-	if got := <-done; got != "does-not-exist.invalid" {
+	if got := <-done; got != "upstream-routing.example.com" {
 		t.Fatal(got)
 	}
 }

@@ -16,6 +16,7 @@ import (
 	_ "time/tzdata"
 
 	"github.com/sylvinus/agent-vm/internal/guestprofile"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 const ConfigEnv = "CLAUDE_CAGE_CONFIG"
@@ -34,10 +35,14 @@ type Config struct {
 	// TLSClientHelloSplit is loaded from workbench.json beside this file so
 	// older versions with DisallowUnknownFields on config.json stay compatible.
 	TLSClientHelloSplit bool `json:"-"`
+	DNSUseCustomDoH     bool `json:"-"`
+	nodeDNSURL          string
+	nodeDNSConnectIP    string
+	localProxyDNS       bool
 }
 
 func DefaultConfig() Config {
-	return Config{ProxyURL: "socks5://127.0.0.1:17896", DNSURL: "https://1.1.1.1/dns-query", Timezone: "Etc/UTC", Locale: "en_US.UTF-8", BrowserLanguage: "en-US"}
+	return Config{ProxyURL: "socks5://127.0.0.1:17896", DNSURL: managedproxy.DefaultGuestDNSURL, Timezone: "Etc/UTC", Locale: "en_US.UTF-8", BrowserLanguage: "en-US"}
 }
 
 func Load(path string) (Config, error) {
@@ -60,23 +65,35 @@ func Load(path string) (Config, error) {
 	if err = c.Validate(); err != nil {
 		return c, err
 	}
-	if c.DNS, err = loadDNSOptions(filepath.Dir(path)); err != nil {
+	dir := filepath.Dir(path)
+	if c.DNS, err = loadDNSOptions(dir); err != nil {
 		return c, err
 	}
-	c.TLSClientHelloSplit = loadTLSClientHelloSplit(filepath.Dir(path))
-	c.GuestProfile, err = guestprofile.Load(filepath.Dir(path))
+	prefs := loadNetworkPreferences(dir)
+	c.TLSClientHelloSplit, c.DNSUseCustomDoH = prefs.TLSClientHelloSplit, prefs.DNSUseCustomDoH
+	if c.ProxyRevision != "" {
+		if store, err := proxyDNSStore.Load(dir); err == nil && store.Revision == c.ProxyRevision && store.Endpoint() == c.ProxyURL {
+			c = c.WithProxyDNS(store, store.Selected)
+		}
+	}
+	c.GuestProfile, err = guestprofile.Load(dir)
 	return c, err
 }
 
-func loadTLSClientHelloSplit(dir string) bool {
-	var prefs struct {
-		TLSClientHelloSplit bool `json:"tls_client_hello_split"`
-	}
+var proxyDNSStore managedproxy.StoreReader
+
+type networkPreferences struct {
+	TLSClientHelloSplit bool `json:"tls_client_hello_split"`
+	DNSUseCustomDoH     bool `json:"dns_use_custom_doh"`
+}
+
+func loadNetworkPreferences(dir string) networkPreferences {
+	var prefs networkPreferences
 	data, err := os.ReadFile(filepath.Join(dir, "workbench.json"))
 	if err != nil || len(data) > 1<<20 || json.Unmarshal(data, &prefs) != nil {
-		return false
+		return networkPreferences{}
 	}
-	return prefs.TLSClientHelloSplit
+	return prefs
 }
 
 func (c Config) Validate() error {

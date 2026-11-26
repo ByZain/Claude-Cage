@@ -241,8 +241,8 @@ func runMaintenanceScript(ctx context.Context, configPath string, cfg cage.Confi
 	if err != nil {
 		return err
 	}
-	proxy := &maintenanceProxy{token: randomToken(), ctx: ctx, dial: egress.DialContext, connections: make(map[net.Conn]bool)}
-	proxy.transport = &http.Transport{Proxy: nil, DialContext: egress.DialContext, DisableKeepAlives: true}
+	proxy := &maintenanceProxy{token: randomToken(), ctx: ctx, dial: egress.DialDownload, connections: make(map[net.Conn]bool)}
+	proxy.transport = &http.Transport{Proxy: nil, DialContext: egress.DialDownload, DisableKeepAlives: true}
 	server := &http.Server{Handler: proxy, ReadHeaderTimeout: 10 * time.Second}
 	go func() { _ = server.Serve(listener) }()
 	defer server.Close()

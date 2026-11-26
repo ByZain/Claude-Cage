@@ -32,6 +32,14 @@ import { AppearanceSettings } from "./appearance-settings";
 import { NotificationSettings } from "./notification-settings";
 import { ProxySettings } from "./proxy-settings";
 import { ExitPolicyFields } from "./exit-policy";
+import {
+  buildSettingsPayload,
+  dnsFallbackPlaceholder,
+  dnsModeFields,
+  dnsModeSummary,
+  showsGlobalDoH,
+  usesCustomDoH,
+} from "./initialization-dns-state.mjs";
 import { canonicalExitPolicy } from "./safety-state.mjs";
 import { EnvironmentVersions } from "./environment-versions";
 import { EnvironmentStorage } from "./environment-storage";
@@ -89,14 +97,19 @@ export function SettingsPanel({
     JSON.stringify({
       ...draft,
       browser_home_url: undefined,
+      dns_effective_mode: undefined,
+      dns_node_host: undefined,
       exit_policy: canonicalExitPolicy(draft.exit_policy),
     }) !==
     JSON.stringify({
       ...current,
       browser_home_url: undefined,
+      dns_effective_mode: undefined,
+      dns_node_host: undefined,
       exit_policy: canonicalExitPolicy(current.exit_policy),
     });
   const environmentChanged = [
+    "dns_use_custom_doh",
     "dns_url",
     "dns_fallback_urls",
     "dns_public_fallback",
@@ -117,10 +130,14 @@ export function SettingsPanel({
   );
   const busy =
     Boolean(status.job?.running) || Boolean(status.storage_recovery?.required) || probing || submitting || Boolean(jobId);
+  const showDoH = showsGlobalDoH(current, draft);
   // Project folders of the other guest systems are always read directly.
   const update = (key, value) => {
-    setDraft((p) => ({ ...p, [key]: value }));
-    if (["dns_url", "dns_fallback_urls", "dns_public_fallback"].includes(key)) setProbe(null);
+    const editsDoH = ["dns_url", "dns_fallback_urls", "dns_public_fallback"].includes(key);
+    const changes = key === "dns_use_custom_doh" ? dnsModeFields(value) :
+      editsDoH ? { dns_use_custom_doh: true, [key]: value } : { [key]: value };
+    setDraft((p) => ({ ...p, ...changes }));
+    if (editsDoH || key === "dns_use_custom_doh") setProbe(null);
     setError("");
   };
   const close = async () => {
@@ -158,7 +175,7 @@ export function SettingsPanel({
     setProbeFailed(false);
     setError("");
     try {
-      const result = await api("/settings/probe", draft);
+      const result = await api("/settings/probe", buildSettingsPayload(draft, draft));
       setProbe(result);
       if (draft.auto_timezone)
         setDraft((previous) => ({ ...previous, timezone: result.timezone }));
@@ -200,7 +217,7 @@ export function SettingsPanel({
     setStaticDraftOffer(false);
     setSubmitting(true);
     try {
-      const payload = { ...draft };
+      const payload = buildSettingsPayload(draft, draft);
       delete payload.browser_home_url;
       if (saveStaticDraft) payload.save_static_draft = true;
       const result = await api("/settings", payload);
@@ -345,29 +362,45 @@ export function SettingsPanel({
                 <details className="settings-disclosure-card">
                   <summary>
                     <SlidersHorizontal size={15} />
-                    <span>{tr("加密 DNS")}</span>
-                    <small>{draft.dns_url ? draft.dns_url.replace(/^https?:\/\//, "").split("/")[0] : ""}</small>
+                    <span>{tr("DNS 解析")}</span>
+                    <small>{dnsModeSummary(current, draft, tr)}</small>
                     <ChevronDown size={15} className="settings-disclosure-chevron" />
                   </summary>
                   <div className="settings-disclosure-body">
-                    <label>
-                      {tr("加密 DNS")}
+                    <label className="settings-row settings-switch-row">
+                      <span className="settings-row-copy">
+                        <strong>{tr("指定加密 DNS")}</strong>
+                      </span>
                       <input
-                        value={draft.dns_url}
-                        onChange={(e) => update("dns_url", e.target.value)}
-                        spellCheck="false"
+                        role="switch"
+                        type="checkbox"
+                        checked={usesCustomDoH(draft)}
+                        onChange={(e) => update("dns_use_custom_doh", e.target.checked)}
                       />
                     </label>
-                    <label>
-                      {tr("备用加密 DNS（每行一个，最多 4 个）")}
-                      <textarea
-                        rows={2}
-                        value={(draft.dns_fallback_urls ?? []).join("\n")}
-                        onChange={(e) => update("dns_fallback_urls", e.target.value.split(/\r?\n/))}
-                        spellCheck="false"
-                        placeholder="https://…/dns-query"
-                      />
-                    </label>
+                    {!showDoH && current.dns_effective_mode === "upstream" && <p className="field-help">
+                      {tr("域名由本机代理解析。可编辑节点填写 DoH 地址，或在这里指定加密 DNS。")}
+                    </p>}
+                    {showDoH && <>
+                      <label>
+                        {tr("加密 DNS")}
+                        <input
+                          value={draft.dns_url}
+                          onChange={(e) => update("dns_url", e.target.value)}
+                          spellCheck="false"
+                        />
+                      </label>
+                      <label>
+                        {tr("备用加密 DNS（每行一个，最多 4 个）")}
+                        <textarea
+                          rows={2}
+                          value={(draft.dns_fallback_urls ?? []).join("\n")}
+                          onChange={(e) => update("dns_fallback_urls", e.target.value.split(/\r?\n/))}
+                          spellCheck="false"
+                          placeholder={dnsFallbackPlaceholder(draft)}
+                        />
+                      </label>
+                    </>}
                     <label>
                       {tr("节点域名解析（每行一个数字 IP 的 DoH，留空使用默认）")}
                       <textarea
@@ -379,7 +412,7 @@ export function SettingsPanel({
                       />
                     </label>
                     <div className="settings-card settings-card--nested">
-                      <label className="settings-row settings-switch-row" title={tr("业务 DNS、联网检查与内置核心使用同一组端点，均经所选节点发出，按顺序尝试。默认只使用上面的加密 DNS；开启公共 DNS 备用后，查询可能发给第二家服务商。")}>
+                      {showDoH && <label className="settings-row settings-switch-row">
                         <span className="settings-row-copy">
                           <strong>{tr("以上端点都不可用时改用 Google 公共 DNS（8.8.8.8）")}</strong>
                         </span>
@@ -389,7 +422,7 @@ export function SettingsPanel({
                           checked={Boolean(draft.dns_public_fallback)}
                           onChange={(e) => update("dns_public_fallback", e.target.checked)}
                         />
-                      </label>
+                      </label>}
                       <label className="settings-row settings-switch-row" title={tr("默认关闭。仅当所选代理出口会中断 curl 的 TLS 1.3 握手、导致安装或工具下载失败时开启；不影响正常浏览与对话连接。")}>
                         <span className="settings-row-copy">
                           <strong>{tr("安装与工具下载兼容模式（限制 curl 最高使用 TLS 1.2）")}</strong>

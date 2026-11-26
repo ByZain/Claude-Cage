@@ -3,8 +3,11 @@ package vm
 import (
 	"fmt"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
+
+	"github.com/sylvinus/agent-vm/internal/hostproxy"
 )
 
 // ImageDownloadMarker starts the line that names why each Debian image
@@ -12,12 +15,37 @@ import (
 // response, so it stays readable after diagnostics redaction.
 const ImageDownloadMarker = "CAGE_IMAGE_DOWNLOAD_FAILED"
 
-// debianImageMirrors are the locations cageDebianImages offers, in order, and
-// the code each has in ImageDownloadMarker.
+const debianCloudOfficial = "https://cloud.debian.org/images/cloud/"
+
+// debianImageMirrors is the order for a fresh download and the matching
+// location codes in ImageDownloadMarker.
 var debianImageMirrors = []struct{ base, code string }{
-	{"https://cloud.debian.org/images/cloud/", "official"},
 	{"https://mirrors.nju.edu.cn/debian-cdimage/cloud/", "nju"},
 	{"https://mirrors.ustc.edu.cn/debian-cdimage/cloud/", "ustc"},
+	{debianCloudOfficial, "official"},
+}
+
+func ImageDownloadTransport() *http.Transport {
+	transport := hostproxy.NewTransport()
+	transport.Proxy = debianImageProxy(transport.Proxy)
+	return transport
+}
+
+// Direct dialing is specific to the domestic cloud-disk URLs. The underlying
+// socket still follows host routing (including any TUN), and Go reevaluates
+// the proxy choice for the destination of every redirect.
+func debianImageProxy(hostProxy func(*http.Request) (*url.URL, error)) func(*http.Request) (*url.URL, error) {
+	return func(req *http.Request) (*url.URL, error) {
+		if strings.HasSuffix(req.URL.Path, ".qcow2") {
+			location := req.URL.String()
+			for _, mirror := range debianImageMirrors {
+				if mirror.code != "official" && strings.HasPrefix(location, mirror.base) {
+					return nil, nil
+				}
+			}
+		}
+		return hostProxy(req)
+	}
 }
 
 // fileutils.DownloadFile reports each candidate as "failed to download

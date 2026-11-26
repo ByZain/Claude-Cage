@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"time"
@@ -27,8 +28,10 @@ import (
 // Egress has one upstream and no direct fallback. It lives in the hostagent,
 // outside the VM. The guest never receives the upstream credentials.
 type Egress struct {
-	upstream *url.URL
-	dnsURLs  []string
+	upstream                        *url.URL
+	dnsURLs                         []string
+	dnsAuthority, dnsConnectAddress string
+	upstreamDNS                     *upstreamDNS
 	// dnsPreferred is the endpoint that answered last, so a blocked primary
 	// does not cost every query a timeout. dnsPrimaryRetry (Unix nanoseconds)
 	// is when one query next tries the primary endpoint first again, so a
@@ -39,6 +42,7 @@ type Egress struct {
 	public           netguard.Policy
 	connect          proxy.ContextDialer
 	splitClientHello bool
+	downloadDoH      bool
 }
 
 // The SOCKS handshake runs on our socket so TCP half-close remains available
@@ -81,14 +85,45 @@ func NewEgress(c Config) (*Egress, error) {
 		return nil, err
 	}
 	u, _ := url.Parse(c.ProxyURL)
+	dnsMode, _ := c.DNSMode()
 	e := &Egress{
 		upstream:         u,
 		dnsURLs:          c.DNSEndpoints(),
 		connect:          &net.Dialer{Timeout: 20 * time.Second, KeepAlive: 30 * time.Second},
 		splitClientHello: c.TLSClientHelloSplit,
+		downloadDoH:      dnsMode == "node" || c.UsesCustomDoH(),
 	}
-	e.client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: e.DialContext, ForceAttemptHTTP2: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("DNS redirect refused") }}
+	if c.usesUpstreamDNS() {
+		e.upstreamDNS = &upstreamDNS{}
+	}
+	if ip := c.effectiveNodeDNSConnectIP(); ip != "" {
+		endpoint, err := validDoH(c.nodeDNSURL)
+		if err != nil {
+			return nil, err
+		}
+		port := endpoint.Port()
+		if port == "" {
+			port = "443"
+		}
+		e.dnsAuthority = net.JoinHostPort(endpoint.Hostname(), port)
+		e.dnsConnectAddress = net.JoinHostPort(ip, port)
+	}
+	e.client = &http.Client{Timeout: 20 * time.Second, Transport: &http.Transport{Proxy: nil, DialContext: e.dnsDialer(e.DialContext), ForceAttemptHTTP2: true}, CheckRedirect: func(*http.Request, []*http.Request) error { return errors.New("DNS redirect refused") }}
 	return e, nil
+}
+
+// Rewrite only the DoH dial address; net/http uses the request's hostname
+// for TLS verification, SNI, and the HTTP Host header.
+func (e *Egress) dnsDialer(dial func(context.Context, string, string) (net.Conn, error)) func(context.Context, string, string) (net.Conn, error) {
+	if e.dnsAuthority == "" {
+		return dial
+	}
+	return func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address == e.dnsAuthority {
+			address = e.dnsConnectAddress
+		}
+		return dial(ctx, network, address)
+	}
 }
 
 func (e *Egress) wrapConn(conn net.Conn) net.Conn {
@@ -99,8 +134,65 @@ func (e *Egress) wrapConn(conn net.Conn) net.Conn {
 }
 
 func (e *Egress) Allows(network string, dst netip.AddrPort) bool {
-	// UDP and ICMP have no fallback. Guest DNS uses the dedicated DoH path.
-	return network == "tcp" && dst.Addr().Unmap().Is4() && e.public.Allows(network, dst)
+	if network != "tcp" || !dst.Addr().Unmap().Is4() || dst.Port() == 0 {
+		return false
+	}
+	if e.upstreamDNS != nil {
+		if _, ok := e.upstreamDNS.name(dst.Addr()); ok {
+			return true
+		}
+	}
+	return e.public.Allows(network, dst)
+}
+
+// DialGuest accepts only numeric guest destinations. The guest-only address
+// pool never reaches a socket: assigned addresses become upstream hostnames.
+func (e *Egress) DialGuest(ctx context.Context, network, address string) (net.Conn, error) {
+	dst, err := netip.ParseAddrPort(address)
+	if err != nil || !dst.Addr().Unmap().Is4() || dst.Port() == 0 || (network != "tcp" && network != "tcp4" && network != "tcp6") {
+		return nil, ErrGateClosed
+	}
+	if e.upstreamDNS != nil {
+		if host, ok := e.upstreamDNS.name(dst.Addr()); ok {
+			return e.DialContext(ctx, network, net.JoinHostPort(host, strconv.Itoa(int(dst.Port()))))
+		}
+	}
+	if !e.public.Allows("tcp", dst) {
+		return nil, ErrGateClosed
+	}
+	return e.DialContext(ctx, network, address)
+}
+
+// DialDownload is used by the host-side software download proxies. Their
+// callers restrict requests to software sources. Explicit DoH applies here
+// as well as to downloads initiated through the guest's network stack.
+func (e *Egress) DialDownload(ctx context.Context, network, address string) (net.Conn, error) {
+	if !e.downloadDoH {
+		return e.DialContext(ctx, network, address)
+	}
+	host, port, err := net.SplitHostPort(address)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := netip.ParseAddr(host); err == nil {
+		return e.DialGuest(ctx, network, address)
+	}
+	query := new(dns.Msg).SetQuestion(dns.Fqdn(host), dns.TypeA)
+	reply, err := e.ExchangeDNS(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if reply.Rcode == dns.RcodeSuccess {
+		for _, answer := range reply.Answer {
+			if a, ok := answer.(*dns.A); ok {
+				conn, err := e.DialGuest(ctx, network, net.JoinHostPort(a.A.String(), port))
+				if err == nil {
+					return conn, nil
+				}
+			}
+		}
+	}
+	return nil, fmt.Errorf("无法通过指定加密 DNS 连接 %s", host)
 }
 
 type bufferedConn struct {
@@ -211,9 +303,13 @@ func (e *Egress) DialContext(ctx context.Context, network, addr string) (net.Con
 	return e.wrapConn(&bufferedConn{Conn: conn, reader: r}), nil
 }
 
-// ExchangeDNS forwards DNS wire messages over HTTPS via the same upstream.
+// ExchangeDNS provides guest-only addresses in upstream mode or forwards
+// the DNS wire message to the configured HTTPS resolver through the proxy.
 // It never calls the host resolver, even when the upstream fails.
 func (e *Egress) ExchangeDNS(ctx context.Context, q *dns.Msg) (*dns.Msg, error) {
+	if e.upstreamDNS != nil {
+		return e.upstreamDNS.exchange(q), ctx.Err()
+	}
 	for _, question := range q.Question {
 		// The initial exit policy monitors IPv4. Do not offer an unmeasured
 		// guest IPv6 route; literal IPv6 destinations are denied by Allows too.

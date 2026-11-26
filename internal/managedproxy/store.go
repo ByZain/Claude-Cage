@@ -27,11 +27,21 @@ const Group = "CAGE"
 const MaxImport = 8 << 20
 const maxStoreSize = 32 << 20
 
+const DefaultGuestDNSURL = "https://1.1.1.1/dns-query"
+
+// DefaultGuestDNSEndpoints keeps the same DNS provider while allowing the
+// Cloudflare hostname to take another path when its literal IP is unreachable.
+func DefaultGuestDNSEndpoints() []string {
+	return []string{DefaultGuestDNSURL, "https://cloudflare-dns.com/dns-query"}
+}
+
 type Node struct {
-	ID     string         `json:"id"`
-	Name   string         `json:"name"`
-	Type   string         `json:"type"`
-	Config map[string]any `json:"config"`
+	ID             string         `json:"id"`
+	Name           string         `json:"name"`
+	Type           string         `json:"type"`
+	Config         map[string]any `json:"config"`
+	Loopback       bool           `json:"loopback,omitempty"`
+	LoopbackDNSURL string         `json:"loopback_dns_url,omitempty"`
 }
 type Source struct {
 	ID        string      `json:"id"`
@@ -73,7 +83,7 @@ func (s Store) NodeResolvers() []string {
 // the guest DNS endpoints copied when the route was applied.
 func (s Store) CoreDNS() []string {
 	if len(s.GuestDNS) == 0 {
-		return []string{"https://1.1.1.1/dns-query"}
+		return DefaultGuestDNSEndpoints()
 	}
 	return append([]string(nil), s.GuestDNS...)
 }
@@ -361,6 +371,9 @@ func (s Store) Runtime(profile string) ([]byte, error) {
 }
 
 func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
+	if s.loopbackUsesPort(s.Port) {
+		return nil, errors.New("Cage 内置代理监听端口与已配置的本机上游端口冲突，请修改 Cage 的监听端口")
+	}
 	blocked := s.BlockedNodes()
 	route, err := s.route(blocked)
 	if err != nil {
@@ -374,11 +387,15 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 		}
 	}
 	proxies := []map[string]any{}
+	var loopbackNodes []string
 	originals := map[string]map[string]any{}
 	for _, src := range s.Sources {
 		for _, n := range src.Nodes {
 			if blocked[n.ID] != "" {
 				continue
+			}
+			if n.loopbackPort() != 0 {
+				loopbackNodes = append(loopbackNodes, n.ID)
 			}
 			config := make(map[string]any, len(n.Config))
 			for key, value := range n.Config {
@@ -458,6 +475,9 @@ func (s Store) runtimeWithSocket(socketPath string) ([]byte, error) {
 		}
 	}
 	config["proxies"] = proxies
+	if len(loopbackNodes) > 0 {
+		config["x-cage-loopback-nodes"] = loopbackNodes
+	}
 	config["authentication"] = auth
 	config["rules"] = append(rules, "MATCH,REJECT")
 	// Measure a request on the established connection rather than folding

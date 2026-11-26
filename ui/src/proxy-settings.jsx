@@ -68,6 +68,15 @@ function usageLabel(raw) {
     .filter(Boolean)
     .join(" · ");
 }
+const nodeAddressDraft = (node) => ({
+  id: node?.id ?? "",
+  server: String(node?.server ?? ""),
+  port: String(node?.port ?? ""),
+  localUpstream: Boolean(node?.local_upstream),
+  dnsHost: node?.node_dns_host || "",
+  dnsURL: "",
+  clearDNS: false,
+});
 export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupState, initializing = false }) {
   const tr = useTranslation();
   const windowVisible = useWindowVisibility();
@@ -86,7 +95,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     [notice, setNotice] = useState(""),
     [delays, setDelays] = useState({}),
     [fastest, setFastest] = useState(""),
-    [nodeEdit, setNodeEdit] = useState({ id: "", server: "", port: "" }),
+    [nodeEdit, setNodeEdit] = useState(nodeAddressDraft),
     [connections, setConnections] = useState({ connections: [] }),
     [logs, setLogs] = useState([]),
     [port, setPort] = useState("17896"),
@@ -361,7 +370,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       const node = {
         name: manual.name.trim(),
         type: manual.type,
-        server: manual.server.trim(),
+        server: manualServer,
         port: Number(manual.port),
         username: manual.username.trim(),
       };
@@ -373,6 +382,11 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
       }
       if (manual.type === "ssh" && manual.hostKey.trim())
         node["host-key"] = manual.hostKey.split(/\r?\n/).map((key) => key.trim()).filter(Boolean);
+      if (manualLoopback) {
+        if (manual.dnsURL.trim()) node.dns_url = manual.dnsURL.trim();
+        mutate("import", { name: form.name || node.name, loopback_node: node });
+        return;
+      }
       value = {
         ...form,
         name: form.name || node.name,
@@ -393,7 +407,10 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
   const editNodeAddress = () => {
     const port = Number(nodeEdit.port);
     if (!nodeEdit.id || !nodeEdit.server.trim() || !Number.isInteger(port) || port < 1 || port > 65535) return;
-    mutate("edit-node", { id: form.id, node_id: nodeEdit.id, server: nodeEdit.server.trim(), server_port: port });
+    const input = { id: form.id, node_id: nodeEdit.id, server: nodeEdit.server.trim(), server_port: port };
+    const dnsURL = nodeEdit.dnsURL.trim();
+    if (canEditNodeDNS && (nodeEdit.clearDNS || dnsURL)) input.node_dns_url = dnsURL;
+    mutate("edit-node", input);
   };
   const savedRoute = proxy?.route?.length
     ? proxy.route
@@ -426,9 +443,16 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
     chainMode: effectiveChain,
   });
   const manualSSH = manual.type === "ssh";
-  const localListener = isLocalListener(manual.server);
+  const manualServer = manual.server.trim();
+  const loopbackAddress = "127.0.0.1";
+  const canEditNodeDNS = nodeEdit.localUpstream && nodeEdit.server.trim() === loopbackAddress;
+  const manualLoopback = manualServer === loopbackAddress &&
+    (manual.type === "socks5" || manual.type === "http");
+  // URL parsing treats some unfinished numeric addresses as valid IPv4 hosts.
+  const incompleteLoopback = manualServer !== loopbackAddress && loopbackAddress.startsWith(manualServer);
+  const blockedManualServer = !manualLoopback && !incompleteLoopback && isLocalListener(manualServer);
   const manualValid = Boolean(
-    manual.name.trim() && manual.server.trim() && !localListener &&
+    manual.name.trim() && manualServer && !incompleteLoopback && !blockedManualServer &&
     Number.isInteger(Number(manual.port)) && Number(manual.port) > 0 && Number(manual.port) <= 65535 &&
     (!manualSSH || manual.username.trim() &&
       (manual.sshAuth === "password" ? manual.password : manual.privateKey.includes("PRIVATE KEY"))),
@@ -1606,7 +1630,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       remote: s.remote,
                     });
                     const first = !s.remote && s.nodes[0];
-                    setNodeEdit(first ? { id: first.id, server: String(first.server ?? ""), port: String(first.port ?? "") } : { id: "", server: "", port: "" });
+                    setNodeEdit(nodeAddressDraft(first));
                     setMode("url");
                   }}
                 >
@@ -1746,7 +1770,7 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                             disabled={busy}
                             onChange={(e) => {
                               const n = nodesOfSource.find((x) => x.id === e.target.value);
-                              setNodeEdit({ id: e.target.value, server: String(n?.server ?? ""), port: String(n?.port ?? "") });
+                              setNodeEdit(nodeAddressDraft(n));
                             }}
                           >
                             {nodesOfSource.map((n) => (
@@ -1763,9 +1787,36 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                           <input inputMode="numeric" value={nodeEdit.port} disabled={busy} onChange={(e) => setNodeEdit({ ...nodeEdit, port: e.target.value })} />
                         </label>
                       </div>
-                      <p className="field-help">{tr("只修改服务器和端口，认证信息与协议参数保持不变；修改后需重新通过出口检查。")}</p>
+                      {canEditNodeDNS && <>
+                        <label>
+                          {tr("节点 DNS（HTTPS DoH，可选）")}
+                          <input
+                            value={nodeEdit.dnsURL}
+                            placeholder={nodeEdit.dnsHost || "https://…/dns-query"}
+                            aria-describedby="proxy-edit-dns-hint"
+                            disabled={busy || nodeEdit.clearDNS}
+                            spellCheck={false}
+                            onChange={(e) => setNodeEdit({ ...nodeEdit, dnsURL: e.target.value })}
+                          />
+                        </label>
+                        <p id="proxy-edit-dns-hint" className="field-help">
+                          {nodeEdit.dnsHost
+                            ? tr("留空会保留当前地址。清除后，自动模式将域名交给本机代理解析。")
+                            : tr("留空时，自动模式将域名交给本机代理解析。")}
+                        </p>
+                        {nodeEdit.dnsHost && <label className="check-line">
+                          <input
+                            type="checkbox"
+                            checked={nodeEdit.clearDNS}
+                            disabled={busy}
+                            onChange={(e) => setNodeEdit({ ...nodeEdit, dnsURL: "", clearDNS: e.target.checked })}
+                          />
+                          {tr("清除节点 DNS")}
+                        </label>}
+                      </>}
+                      {!canEditNodeDNS && <p className="field-help">{tr("只修改服务器和端口，认证信息与协议参数保持不变；修改后需重新通过出口检查。")}</p>}
                       <button type="button" disabled={busy || !nodeEdit.id || !nodeEdit.server.trim() || !nodeEdit.port} onClick={editNodeAddress}>
-                        {tr("保存地址")}
+                        {canEditNodeDNS ? tr("保存节点设置") : tr("保存地址")}
                       </button>
                     </div>
                     <p className="field-help">{tr("可粘贴或选择新的 YAML 更新此来源；名称不变的节点保留选择与出口规则。留空则只修改名称。")}</p>
@@ -1864,7 +1915,22 @@ export function ProxySettings({ status, onApplied, onConfirm, onDirty, onSetupSt
                       />
                     </label>
                   </div>
-                  {localListener && <p role="alert" className="proxy-source-error">{tr("这里需要节点服务器地址。本机代理端口无法用作节点。")}</p>}
+                  {blockedManualServer && <p role="alert" className="proxy-source-error">{tr("这里需要节点服务器地址。本机代理端口无法用作节点。")}</p>}
+                  {manualLoopback && <>
+                    <label>
+                      {tr("节点 DNS（HTTPS DoH，可选）")}
+                      <input
+                        value={manual.dnsURL}
+                        placeholder="https://…/dns-query"
+                        aria-describedby="proxy-manual-dns-hint"
+                        spellCheck={false}
+                        onChange={(e) => setManual({ ...manual, dnsURL: e.target.value })}
+                      />
+                    </label>
+                    <p id="proxy-manual-dns-hint" className="field-help">
+                      {tr("留空时，自动模式将域名交给本机代理解析。可填写 HTTPS DoH 地址，固定公网 IP 时使用 {0}。", "https://IP/dns-query#域名")}
+                    </p>
+                  </>}
                   {manualSSH && (
                     <label>
                       {tr("认证方式")}

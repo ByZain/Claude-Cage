@@ -414,6 +414,13 @@ func traceIP(body string) string {
 }
 
 func probeDNS(ctx context.Context, e *Egress) error {
+	if e.upstreamDNS != nil {
+		result := e.checkUpstreamHost(ctx, DefaultDNSCheckTarget, "/")
+		if result.Status != DNSCheckOK {
+			return errors.New(result.Detail)
+		}
+		return nil
+	}
 	q := new(dns.Msg)
 	q.SetQuestion("example.com.", dns.TypeA)
 	r, err := e.ExchangeDNS(ctx, q)

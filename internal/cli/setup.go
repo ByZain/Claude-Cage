@@ -485,7 +485,11 @@ func (e *app) buildBase(ctx context.Context, in install, disk, memory, cpus int)
 	}
 	stopBase := func() { _ = b.Stop(ctx, building) }
 
-	fmt.Fprintln(e.io.Stdout, "Creating base VM...")
+	if resume {
+		fmt.Fprintln(e.io.Stdout, "CAGE_IMAGE_RESUME")
+	} else {
+		fmt.Fprintln(e.io.Stdout, "Creating base VM...")
+	}
 	none := []vm.Mount{}
 	if !resume && !windowed(func(w io.Writer) error {
 		template, err := hostimage.LinuxTemplate(string(e.state))

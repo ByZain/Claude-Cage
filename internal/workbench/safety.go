@@ -455,7 +455,7 @@ func dnsBypassIssue(v guestObservation) (issue string, confirmed bool) {
 	case *v.Resolvers.Count == 0:
 		return "客机没有配置任何解析器", false
 	case !*v.Resolvers.Confined:
-		return "客机解析器指向环境外的地址，查询可能绕过加密 DNS", true
+		return "客机解析器指向环境外的地址，查询可能绕过网关", true
 	}
 	return "", false
 }
@@ -858,9 +858,13 @@ func (s *Server) runSafetyCheck() (returned error) {
 	dnsBypass, dnsBypassConfirmed := dnsBypassIssue(boundary)
 	dnsConstrained := boundaryErr == nil && !boundary.PublicDNSAnswered && after.Counters.DNSDenied > state.Counters.DNSDenied && dnsBypass == ""
 	if networkErr == nil && dnsConstrained && network.DNS.Status == 200 && normalState.Counters.ProbeDNS > after.Counters.ProbeDNS {
-		set("dns_transport", cage.CheckPassed, "检查期间公共解析被拒绝；固定 DNS 查询经指定 DoH 与代理完成；客机解析器仅指向环境内地址，到公共 DNS 的 UDP/53、TCP/53 与 DoT/853 直连均未绕过网关", "")
+		evidence := "固定 DNS 查询经指定 DoH 与代理完成"
+		if mode, _ := cfg.DNSMode(); mode == "upstream" {
+			evidence = "固定目标域名经本机代理访问成功"
+		}
+		set("dns_transport", cage.CheckPassed, evidence+"。客机解析器指向环境内地址，网关拒绝了到公共 DNS 的直连检查。", "")
 	} else {
-		result, evidence := cage.CheckUnknown, "公共解析拒绝记录或加密 DNS 查询证据不完整"
+		result, evidence := cage.CheckUnknown, "公共解析拒绝记录或 DNS 连通性证据不完整"
 		if boundaryErr == nil && dnsBypass != "" {
 			evidence = dnsBypass
 			if dnsBypassConfirmed {

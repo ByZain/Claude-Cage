@@ -17,6 +17,7 @@ import (
 
 	gvDNS "github.com/containers/gvisor-tap-vsock/pkg/services/dns"
 	"github.com/miekg/dns"
+	"github.com/sylvinus/agent-vm/internal/managedproxy"
 )
 
 func dohServer(t *testing.T, fail *atomic.Bool, hits *atomic.Int32) *httptest.Server {
@@ -83,8 +84,18 @@ func TestDNSFailsOverToBackupEndpointThroughProxy(t *testing.T) {
 
 func TestDNSEndpointsDefaultsAndOptIn(t *testing.T) {
 	c := DefaultConfig()
-	if got := c.DNSEndpoints(); !reflect.DeepEqual(got, []string{"https://1.1.1.1/dns-query"}) {
+	cloudflare := []string{"https://1.1.1.1/dns-query", "https://cloudflare-dns.com/dns-query"}
+	if got := c.DNSEndpoints(); !reflect.DeepEqual(got, cloudflare) {
 		t.Fatalf("default must stay a single provider: %v", got)
+	}
+	c.DNS = NewDNSOptions(nil, nil, true)
+	if got := c.DNSEndpoints(); !reflect.DeepEqual(got, append(cloudflare, PublicDNSFallback)) {
+		t.Fatalf("public DNS must follow both Cloudflare endpoints: %v", got)
+	}
+	custom := c
+	custom.DNSURL = "https://dns.example/dns-query"
+	if got := custom.DNSEndpoints(); !reflect.DeepEqual(got, []string{custom.DNSURL, PublicDNSFallback}) {
+		t.Fatalf("custom primary unexpectedly gained a Cloudflare fallback: %v", got)
 	}
 	if got := c.BootstrapEndpoints(); !reflect.DeepEqual(got, DefaultBootstrapDNS) {
 		t.Fatalf("bootstrap default changed: %v", got)
@@ -110,6 +121,61 @@ func TestDNSEndpointsDefaultsAndOptIn(t *testing.T) {
 		if c.Validate() == nil {
 			t.Fatalf("invalid options accepted: %+v", bad)
 		}
+	}
+}
+
+func TestAutomaticDNSFollowsAppliedLocalNode(t *testing.T) {
+	profile := t.TempDir()
+	store, err := managedproxy.Load(profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const nodeDNS = "https://dns.example.net/dns-query"
+	input := managedproxy.LoopbackNode{Name: "local DNS", Type: "socks5", Server: "127.0.0.1", Port: 10808, DNSURL: nodeDNS}
+	if err := store.ImportLoopback("local", input); err != nil {
+		t.Fatal(err)
+	}
+	input.DNSURL = ""
+	if err := store.ImportLoopback("port only", input); err != nil {
+		t.Fatal(err)
+	}
+	store.Selected, store.Revision = store.Sources[0].Nodes[0].ID, "applied"
+	if err := store.Save(profile); err != nil {
+		t.Fatal(err)
+	}
+	cfg := DefaultConfig()
+	cfg.ProxyURL, cfg.ProxyRevision = store.Endpoint(), store.Revision
+	data, err := json.Marshal(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(profile, "config.json")
+	if err := os.WriteFile(path, data, 0600); err != nil {
+		t.Fatal(err)
+	}
+	auto, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := auto.DNSEndpoints(); !reflect.DeepEqual(got, []string{nodeDNS}) {
+		t.Fatalf("automatic resolver = %v", got)
+	}
+	if mode, host := auto.DNSMode(); mode != "node" || host != "dns.example.net" {
+		t.Fatalf("resolver status = %q, %q", mode, host)
+	}
+	portOnly := auto.WithProxyDNS(store, store.Sources[1].Nodes[0].ID)
+	if mode, _ := portOnly.DNSMode(); mode != "upstream" || len(portOnly.DNSEndpoints()) != 0 || !reflect.DeepEqual(portOnly.CoreDNSEndpoints(), []string{"rcode://refused"}) {
+		t.Fatal("the port-only local proxy acquired a default resolver")
+	}
+	if err := os.WriteFile(filepath.Join(profile, "workbench.json"), []byte(`{"dns_use_custom_doh":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	explicit, err := Load(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if explicit.Fingerprint() == auto.Fingerprint() || !reflect.DeepEqual(explicit.DNSEndpoints(), []string{managedproxy.DefaultGuestDNSURL}) {
+		t.Fatalf("selecting the same default URL did not override the node: %v", explicit.DNSEndpoints())
 	}
 }
 

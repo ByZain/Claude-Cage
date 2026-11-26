@@ -3,21 +3,75 @@ package vm
 import (
 	"context"
 	"crypto/sha512"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
 
+	"github.com/lima-vm/lima/v2/pkg/downloader"
 	"github.com/lima-vm/lima/v2/pkg/fileutils"
 	"github.com/lima-vm/lima/v2/pkg/limatype"
 	"github.com/opencontainers/go-digest"
 )
+
+func TestDebianImageProxyUsesDirectOnlyForDomesticDiskMirrors(t *testing.T) {
+	hostProxy, _ := url.Parse("http://proxy.example:8080")
+	route := debianImageProxy(func(*http.Request) (*url.URL, error) { return hostProxy, nil })
+	for _, test := range []struct {
+		address string
+		want    *url.URL
+	}{
+		{"https://mirrors.nju.edu.cn/debian-cdimage/cloud/trixie/debian-13.qcow2", nil},
+		{"https://mirrors.ustc.edu.cn/debian-cdimage/cloud/trixie/debian-13.qcow2", nil},
+		{debianCloudOfficial + "trixie/debian-13.qcow2", hostProxy},
+		{"https://mirrors.nju.edu.cn/debian/dists/trixie/Release", hostProxy},
+		{"https://mirrors.nju.edu.cn.example/debian-cdimage/cloud/trixie/debian-13.qcow2", hostProxy},
+	} {
+		request := httptest.NewRequest(http.MethodGet, test.address, nil)
+		if proxy, err := route(request); proxy != test.want || err != nil {
+			t.Errorf("%s: proxy = %v, err = %v, want %v", test.address, proxy, err, test.want)
+		}
+	}
+}
+
+func TestCageDebianMirrorsReuseExistingDownload(t *testing.T) {
+	cache := t.TempDir()
+	t.Setenv("CAGE_LIMA_CACHE_DIR", cache)
+	const suffix = "trixie/debian-13.qcow2"
+	official := debianCloudOfficial + suffix
+	ustc := "https://mirrors.ustc.edu.cn/debian-cdimage/cloud/" + suffix
+	for location, name := range map[string]string{official: "data", ustc: "data.part"} {
+		dir := filepath.Join(cache, "download", "by-url-sha256", downloader.CacheKey(location))
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, name), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sum := sha512.Sum512([]byte("fixture"))
+	data, err := cageDebianImages([]limatype.Image{{
+		File: limatype.File{Location: official, Digest: digest.NewDigestFromBytes(digest.SHA512, sum[:])}, Variant: "genericcloud",
+	}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var candidates []limatype.Image
+	if err := json.Unmarshal(data, &candidates); err != nil {
+		t.Fatal(err)
+	}
+	if len(candidates) != 3 || candidates[0].Location != official || candidates[1].Location != ustc {
+		t.Fatalf("fresh downloads precede existing bytes: %+v", candidates)
+	}
+}
 
 // Real failures from the image downloader, joined as instance.Prepare joins
 // its candidates: each becomes one fixed code, partial data noted.
@@ -67,7 +121,7 @@ func TestImageDownloadSummaryNamesDebianMirrors(t *testing.T) {
 		lines = append(lines, fmt.Sprintf("failed to download `%s%s`: %s", debianImageMirrors[i].base, image, cause))
 	}
 	got := ImageDownloadSummary(errors.New(strings.Join(lines, "\n")))
-	if want := ImageDownloadMarker + " official:eof:kept nju:http-429:none ustc:checksum:none"; got != want {
+	if want := ImageDownloadMarker + " nju:eof:kept ustc:http-429:none official:checksum:none"; got != want {
 		t.Fatalf("summary = %q, want %q", got, want)
 	}
 	for _, err := range []error{nil, errors.New("failed to start: exit status 1"), errors.New("failed to download the nerdctl archive")} {
@@ -89,7 +143,7 @@ func TestImageDownloadSummaryNamesHostProxyFailure(t *testing.T) {
 	for i, scheme := range []string{"http", "socks5"} {
 		proxy, _ := url.Parse(scheme + "://" + address)
 		client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxy)}}
-		location := debianImageMirrors[i].base + "debian.qcow2"
+		location := []string{debianCloudOfficial, debianImageMirrors[0].base}[i] + "debian.qcow2"
 		_, err := client.Get(location)
 		if err == nil {
 			t.Fatalf("%s proxy at a closed port answered", scheme)
@@ -120,7 +174,7 @@ func TestImageDownloadSummaryNamesHostProxySettingsFailure(t *testing.T) {
 		"主机代理设置无效，请检查系统代理设置",
 	} {
 		client := &http.Client{Transport: &http.Transport{Proxy: func(*http.Request) (*url.URL, error) { return nil, errors.New(message) }}}
-		location := debianImageMirrors[0].base + "debian.qcow2"
+		location := debianCloudOfficial + "debian.qcow2"
 		_, err := client.Get(location)
 		if err == nil {
 			t.Fatal("request without a proxy decision succeeded")

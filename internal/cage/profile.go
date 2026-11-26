@@ -54,6 +54,17 @@ func (c Config) Fingerprint() string {
 	if c.TLSClientHelloSplit {
 		h.Write([]byte("\ntls_client_hello_split=1"))
 	}
+	if c.DNSUseCustomDoH {
+		h.Write([]byte("\ndns_use_custom_doh=1"))
+	}
+	if c.usesUpstreamDNS() {
+		h.Write([]byte("\nnode_dns=upstream"))
+	} else if c.localProxyDNS && !c.UsesCustomDoH() {
+		h.Write([]byte("\nnode_dns=" + c.nodeDNSURL))
+		if connectIP := c.effectiveNodeDNSConnectIP(); connectIP != "" {
+			h.Write([]byte("\nnode_dns_connect_ip=" + connectIP))
+		}
+	}
 	return hex.EncodeToString(h.Sum(nil))
 }
 

@@ -18,6 +18,10 @@ test("isSourceFormDirty ignores untouched new and edit forms while catching real
   assert.equal(isSourceFormDirty({ ...emptyFormDefaults }, "file", emptyManualDefaults, sources), false);
   assert.equal(isSourceFormDirty({ ...emptyFormDefaults }, "manual", emptyManualDefaults, sources), false);
   assert.equal(
+    isSourceFormDirty({ ...emptyFormDefaults }, "manual", { ...emptyManualDefaults, dnsURL: "https://dns.example.net/dns-query" }, sources),
+    true,
+  );
+  assert.equal(
     isSourceFormDirty({ ...emptyFormDefaults, name: "待导入的来源" }, "url", emptyManualDefaults, sources),
     true,
   );

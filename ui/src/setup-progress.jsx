@@ -57,7 +57,7 @@ export function SetupProgress({ job, onDetails, onStop, onRetry, onDNS, disconne
     </div>
     <div className="setup-transfer-actions">
       <button className="text-button" type="button" onClick={onDetails}>{tr("操作详情")}</button>
-      {failed && onDNS && <button type="button" onClick={onDNS} disabled={disconnected}>{tr("测试或修改加密 DNS")}</button>}
+      {failed && onDNS && <button type="button" onClick={onDNS} disabled={disconnected}>{tr("测试或修改 DNS")}</button>}
       {failed
         ? <button type="button" className="primary" onClick={onRetry} disabled={disconnected}>{tr("继续安装")}</button>
         : <button type="button" onClick={onStop} disabled={disconnected}>{tr("停止安装")}</button>}

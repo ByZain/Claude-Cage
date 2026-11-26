@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -145,5 +146,60 @@ func TestEditNodeAddressKeepsCredentialsAndIdentity(t *testing.T) {
 	}
 	if got := nodeConfig(t, s, "local", "A"); got["server"] != "2001:db8::1" || fmt.Sprint(got["port"]) != "443" {
 		t.Fatal("rejected edits changed the node")
+	}
+}
+
+func TestManualLoopbackProxyImportAndApply(t *testing.T) {
+	s, remote := localUpdateServer(t)
+	in := proxyInput{Name: "本机客户端", LoopbackNode: &managedproxy.LoopbackNode{
+		Name: "本机出口", Type: "socks5", Server: "127.0.0.1", Port: 10808, DNSURL: "https://dns.example.net/dns-query",
+	}}
+	if err := checkProxyInput("import", in); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.changeProxy("import", in, nil); err != nil {
+		t.Fatal(err)
+	}
+	p, err := managedproxy.Load(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	local := p.Sources[len(p.Sources)-1].Nodes[0].ID
+	if err := s.changeProxy("route", proxyInput{NodeIDs: []string{remote, local}}, nil); err == nil {
+		t.Fatal("loopback was allowed after a remote hop")
+	}
+	if err := s.changeProxy("select", proxyInput{NodeID: remote, Port: 10808}, nil); err == nil {
+		t.Fatal("the managed core was allowed to claim the local upstream's port")
+	}
+	if err := s.changeProxy("select", proxyInput{NodeID: local}, nil); err != nil {
+		t.Fatal(err)
+	}
+	p, err = managedproxy.Load(s.profile)
+	if err != nil || p.Selected != local {
+		t.Fatalf("manual node not applied: %v", err)
+	}
+	if got := p.CoreDNS(); len(got) != 1 || got[0] != in.LoopbackNode.DNSURL {
+		t.Fatalf("applied node's DNS did not reach the core: %v", got)
+	}
+	if _, err := p.NodeEndpoint(local); err != nil {
+		t.Fatal(err)
+	}
+	config, err := p.Runtime(s.profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	config, err = managedproxy.BindInterface(config, "test-uplink")
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(managedproxy.Dir(s.profile), "config.yaml")
+	if err := managedproxy.Write(path, config); err != nil {
+		t.Fatal(err)
+	}
+	if name, err := managedproxy.BoundInterface(path); err != nil || name != "test-uplink" || !managedproxy.BindingMatches(path, name) {
+		t.Fatalf("runtime inspection rejected the manual loopback: %q %v", name, err)
+	}
+	if _, err := managedproxy.Parse([]byte("proxies: [{name: local, type: socks5, server: 127.0.0.1, port: 10808, loopback: true}]"), "untrusted"); err == nil {
+		t.Fatal("imported YAML bypassed the manual-only rule")
 	}
 }

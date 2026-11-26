@@ -89,6 +89,10 @@ func parseSetupProgress(line string) *SetupProgress {
 		return p
 	}
 	switch line {
+	case "Creating base VM...":
+		return &SetupProgress{Phase: "image", Label: "正在准备 Debian 13 镜像"}
+	case "CAGE_IMAGE_RESUME":
+		return &SetupProgress{Phase: "image", Label: "正在继续已有的 Debian 安装"}
 	case "CAGE_IMAGE_READY":
 		return &SetupProgress{Phase: "image", Label: "正在启动 Linux 基础环境"}
 	case "CAGE_IMAGE_VERIFY":

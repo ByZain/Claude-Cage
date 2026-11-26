@@ -76,12 +76,10 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 	if err != nil {
 		return nil, err
 	}
-	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	port, err := preflightPort(s)
 	if err != nil {
 		return nil, fmt.Errorf("无法为候选代理探测分配本机端口：%w", err)
 	}
-	port := ln.Addr().(*net.TCPAddr).Port
-	_ = ln.Close()
 
 	workDir, err := os.MkdirTemp("", "cage-proxy-preflight-*")
 	if err != nil {
@@ -203,4 +201,20 @@ func StartPreflight(ctx context.Context, profile string, s Store) (*PreflightPro
 			}
 		}
 	}
+}
+
+func preflightPort(s Store) (int, error) {
+	// An upstream may be offline during planning. Avoid even its unbound port.
+	for range 8 {
+		ln, err := net.Listen("tcp4", "127.0.0.1:0")
+		if err != nil {
+			return 0, err
+		}
+		port := ln.Addr().(*net.TCPAddr).Port
+		_ = ln.Close()
+		if !s.loopbackUsesPort(port) {
+			return port, nil
+		}
+	}
+	return 0, errors.New("分配的端口与已配置的本机上游端口冲突")
 }

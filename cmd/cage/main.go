@@ -27,6 +27,7 @@ import (
 	"github.com/sylvinus/agent-vm/internal/limaembed"
 	"github.com/sylvinus/agent-vm/internal/managedproxy"
 	"github.com/sylvinus/agent-vm/internal/uilocale"
+	"github.com/sylvinus/agent-vm/internal/vm"
 	"github.com/sylvinus/agent-vm/internal/workbench"
 	"io"
 	"os/signal"
@@ -542,9 +543,9 @@ func run() int {
 	for _, name := range []string{"HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "FTP_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "ftp_proxy", "no_proxy", "ANTHROPIC_API_KEY", "CLAUDE_CODE_OAUTH_TOKEN"} {
 		os.Unsetenv(name)
 	}
-	// Lima's host-side image downloader follows system proxy settings/TUN.
-	// Guest traffic keeps the isolated hostagent hooks in limaembed.Run.
-	http.DefaultTransport = hostproxy.NewTransport()
+	// Lima downloads domestic image mirrors directly on the host, with the
+	// existing host proxy for other destinations. Guest traffic has its own hooks.
+	http.DefaultTransport = vm.ImageDownloadTransport()
 	if limaembed.Run(args) {
 		return 0
 	}
@@ -607,6 +608,17 @@ func run() int {
 		return 0
 	}
 	if args[0] == "setup" {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		dnsErr := cage.ProbeInstallDNS(ctx, cfg)
+		cancel()
+		if dnsErr != nil {
+			marker := cage.InstallDNSFailureMarker
+			if mode, _ := cfg.DNSMode(); mode == "upstream" {
+				marker = cage.InstallUpstreamFailureMarker
+			}
+			fmt.Fprintln(os.Stderr, marker)
+			return fail(dnsErr)
+		}
 		if cfg.GuestProfile == nil {
 			loc, e := cage.GetStorageLocation(filepath.Dir(path))
 			if e != nil {

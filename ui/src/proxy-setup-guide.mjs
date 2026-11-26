@@ -15,6 +15,7 @@ export const emptyManualDefaults = {
   port: "1080",
   username: "",
   password: "",
+  dnsURL: "",
   sshAuth: "password",
   privateKey: "",
   passphrase: "",
@@ -56,6 +57,7 @@ export function isSourceFormDirty(form, mode, manual, sources = []) {
       String(manual.port ?? "") !== defaultPort ||
       String(manual.username ?? "").trim() ||
       String(manual.password ?? "") ||
+      String(manual.dnsURL ?? "").trim() ||
       manual.sshAuth !== emptyManualDefaults.sshAuth ||
       String(manual.privateKey ?? "").trim() ||
       String(manual.passphrase ?? "") ||
